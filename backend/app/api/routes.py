@@ -90,6 +90,11 @@ async def health(container: AppContainer = Depends(get_container)) -> HealthResp
 
 @router.get("/symbols", response_model=list[SymbolInfo], dependencies=[Depends(require_api_auth)])
 async def list_symbols(container: AppContainer = Depends(get_container)) -> list[SymbolInfo]:
+    if isinstance(container.broker, KiwoomRestClient):
+        try:
+            return await container.broker.refresh_watchlist_quotes()
+        except (BrokerError, LiveTradingDisabledError):
+            logger.warning("Failed to refresh Kiwoom watchlist quotes; returning cached list")
     return container.broker.list_symbols()
 
 

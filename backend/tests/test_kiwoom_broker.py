@@ -284,3 +284,122 @@ async def test_paper_broker_orders_positions_and_validation() -> None:
     assert any(t.symbol == "005930" for t in ticks)
     assert broker.get_quote("005930").symbol == before_quote.symbol
     assert asyncio.iscoroutinefunction(broker.place_order)
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_rest_live_schema_kt00018_kt00001_and_ka10001() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        api_id = headers.get("api-id")
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(
+                200, json={"token": "mock-tok", "expires_dt": "20991231235959"}
+            )
+        if request.url.path == "/api/dostk/acnt" and api_id == "kt00018":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "prsm_dpst_aset_amt": "000000100000000",
+                    "tot_evlt_amt": "000000000000000",
+                    "tot_evlt_pl": "000000000000000",
+                    "acnt_evlt_remn_indv_tot": [],
+                },
+            )
+        if request.url.path == "/api/dostk/acnt" and api_id == "kt00001":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "ord_alow_amt": "000000100000000",
+                    "entr": "000000100000000",
+                },
+            )
+        if request.url.path == "/api/dostk/stkinfo" and api_id == "ka10001":
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "stk_cd": "005930",
+                    "stk_nm": "삼성전자",
+                    "cur_prc": "-182400",
+                    "pred_pre": "-4600",
+                    "flu_rt": "-2.46",
+                    "trde_qty": "11748076",
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        broker_mode="kiwoom",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        kiwoom_app_key="synthetic-key",
+        kiwoom_secret_key="synthetic-secret",
+    )
+    async with httpx.AsyncClient(
+        base_url=settings.kiwoom_base_url, transport=httpx.MockTransport(handler)
+    ) as http_client:
+        client = KiwoomRestClient(
+            settings=settings,
+            http_client=http_client,
+            rate_limiter=AsyncTokenBucketLimiter(rate=50, per_seconds=1.0),
+        )
+        summary = await client.get_account_summary()
+        assert summary.cash == 100_000_000.0
+        assert summary.total_equity == 100_000_000.0
+
+        quote = await client.fetch_quote("005930")
+        assert quote.price == 182_400.0
+        assert quote.change == -4_600.0
+        assert quote.change_pct == -2.46
+        assert quote.volume == 11_748_076
+        assert await client.get_reference_price("005930") == 182_400.0
+
+
+@pytest.mark.asyncio
+async def test_kiwoom_rest_retries_on_http_429() -> None:
+    quote_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal quote_attempts
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(
+                200, json={"token": "mock-tok", "expires_dt": "20991231235959"}
+            )
+        if request.url.path == "/api/dostk/stkinfo":
+            quote_attempts += 1
+            if quote_attempts == 1:
+                return httpx.Response(429, json={"return_code": -1, "return_msg": "Rate limit"})
+            return httpx.Response(
+                200,
+                json={
+                    "return_code": 0,
+                    "stk_cd": "005930",
+                    "stk_nm": "삼성전자",
+                    "cur_prc": "182400",
+                    "pred_pre": "0",
+                    "flu_rt": "0.00",
+                    "trde_qty": "1000",
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        broker_mode="kiwoom",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        kiwoom_app_key="synthetic-key",
+        kiwoom_secret_key="synthetic-secret",
+    )
+    async with httpx.AsyncClient(
+        base_url=settings.kiwoom_base_url, transport=httpx.MockTransport(handler)
+    ) as http_client:
+        client = KiwoomRestClient(
+            settings=settings,
+            http_client=http_client,
+            rate_limiter=AsyncTokenBucketLimiter(rate=50, per_seconds=1.0),
+        )
+        quote = await client.fetch_quote("005930")
+        assert quote_attempts == 2
+        assert quote.price == 182_400.0

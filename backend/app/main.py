@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_router
 from app.backtest.engine import BacktestEngine
-from app.broker.base import BrokerClient
+from app.broker.base import BrokerClient, BrokerError
 from app.broker.kiwoom_rest import KiwoomRestClient
 from app.broker.paper_broker import PaperBroker
 from app.config import Settings
@@ -52,10 +52,17 @@ class AppContainer:
         )
 
     async def build_snapshot(self, event_type: str = "snapshot") -> dict[str, Any]:
+        if isinstance(self.broker, KiwoomRestClient):
+            try:
+                quotes = await self.broker.refresh_watchlist_quotes()
+            except BrokerError:
+                quotes = self.broker.list_symbols()
+        else:
+            quotes = self.broker.list_symbols()
         account = await self.broker.get_account_summary()
         return {
             "type": event_type,
-            "quotes": [s.model_dump() for s in self.broker.list_symbols()],
+            "quotes": [s.model_dump() for s in quotes],
             "account": account.model_dump(),
             "bot": self.auto_trader.status().model_dump(),
             "risk": self.risk.status().model_dump(),
@@ -109,20 +116,25 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tick_task: asyncio.Task[None] | None = None
 
-        async def _paper_tick_loop() -> None:
+        async def _live_tick_loop() -> None:
             while True:
-                await asyncio.sleep(2.0)
+                interval = 2.0 if isinstance(container.broker, PaperBroker) else 15.0
+                await asyncio.sleep(interval)
                 try:
                     if isinstance(container.broker, PaperBroker):
                         container.broker.step_ticks()
                         await container.broadcast_snapshot(event_type="tick")
+                    elif isinstance(container.broker, KiwoomRestClient) and container.ws_clients:
+                        await container.broadcast_snapshot(event_type="tick")
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.exception("Background paper tick loop error")
+                    logger.exception("Background live tick loop error")
 
-        if enable_background_ticks and isinstance(container.broker, PaperBroker):
-            tick_task = asyncio.create_task(_paper_tick_loop())
+        if enable_background_ticks and isinstance(
+            container.broker, (PaperBroker, KiwoomRestClient)
+        ):
+            tick_task = asyncio.create_task(_live_tick_loop())
 
         try:
             yield

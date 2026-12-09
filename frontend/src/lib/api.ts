@@ -18,7 +18,7 @@ export const API_BASE_URL =
 export const WS_LIVE_URL =
   process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/live";
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 25_000;
 
 interface FastApiErrorBody {
   detail?: string | Array<{ msg?: string }>;

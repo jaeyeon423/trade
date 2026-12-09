@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -99,8 +100,20 @@ class KiwoomRestClient(BrokerClient):
             base_url=expected_base,
             timeout=10.0,
         )
-        self._limiter = rate_limiter or AsyncTokenBucketLimiter(rate=5, per_seconds=1.0)
+        default_limiter = (
+            AsyncTokenBucketLimiter(rate=1, per_seconds=0.65)
+            if settings.kiwoom_env == "mock"
+            else AsyncTokenBucketLimiter(rate=5, per_seconds=1.0)
+        )
+        self._limiter = rate_limiter or default_limiter
         self._token_lock = asyncio.Lock()
+        self._account_lock = asyncio.Lock()
+        self._chart_lock = asyncio.Lock()
+        self._quote_refresh_lock = asyncio.Lock()
+        self._last_quote_refresh_at = 0.0
+        self._cached_account: AccountSummary | None = None
+        self._account_cached_at = 0.0
+        self._candle_cache: dict[str, tuple[float, list[Candle]]] = {}
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
         self._orders: deque[OrderRecord] = deque(maxlen=200)
@@ -138,20 +151,28 @@ class KiwoomRestClient(BrokerClient):
                 assert self._token is not None
                 return self._token
 
-            await self._limiter.acquire()
-            try:
-                response = await self._http.post(
-                    "/oauth2/token",
-                    headers={"Content-Type": "application/json;charset=UTF-8"},
-                    json={
-                        "grant_type": "client_credentials",
-                        "appkey": self._settings.kiwoom_app_key.get_secret_value(),
-                        "secretkey": self._settings.kiwoom_secret_key.get_secret_value(),
-                    },
-                )
-            except httpx.HTTPError as exc:
-                raise KiwoomApiError(f"Kiwoom OAuth network error: {exc}") from exc
+            response = None
+            for attempt in range(4):
+                await self._limiter.acquire()
+                try:
+                    response = await self._http.post(
+                        "/oauth2/token",
+                        headers={"Content-Type": "application/json;charset=UTF-8"},
+                        json={
+                            "grant_type": "client_credentials",
+                            "appkey": self._settings.kiwoom_app_key.get_secret_value(),
+                            "secretkey": self._settings.kiwoom_secret_key.get_secret_value(),
+                        },
+                    )
+                except httpx.HTTPError as exc:
+                    raise KiwoomApiError(f"Kiwoom OAuth network error: {exc}") from exc
 
+                if response.status_code == 429 and attempt < 3:
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                break
+
+            assert response is not None
             if response.status_code >= 400:
                 raise KiwoomApiError(f"Kiwoom OAuth failed with HTTP {response.status_code}")
 
@@ -185,8 +206,11 @@ class KiwoomRestClient(BrokerClient):
         self, path: str, api_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         self._settings.assert_kiwoom_allowed()
-        for attempt in range(2):
-            token = await self._ensure_token(force_refresh=(attempt == 1))
+        refreshed_token = False
+        force_next = False
+        for attempt in range(4):
+            token = await self._ensure_token(force_refresh=force_next)
+            force_next = False
             await self._limiter.acquire()
             try:
                 response = await self._http.post(
@@ -201,9 +225,15 @@ class KiwoomRestClient(BrokerClient):
             except httpx.HTTPError as exc:
                 raise KiwoomApiError(f"Kiwoom TR {api_id} network error: {exc}") from exc
 
-            if response.status_code == 401 and attempt == 0:
+            if response.status_code == 401 and not refreshed_token:
                 self._token = None
                 self._token_expires_at = None
+                refreshed_token = True
+                force_next = True
+                continue
+
+            if response.status_code == 429 and attempt < 3:
+                await asyncio.sleep(0.8 * (attempt + 1))
                 continue
 
             if response.status_code >= 400:
@@ -225,108 +255,198 @@ class KiwoomRestClient(BrokerClient):
         raise KiwoomApiError(f"Kiwoom TR {api_id} unauthorized after token refresh")
 
     async def get_account_summary(self) -> AccountSummary:
-        data = await self._post_tr(
-            "/api/dostk/acnt",
-            "kt00018",
-            {
-                "acnt_no": self._settings.kiwoom_account_no,
-                "qry_tp": "1",
-                "dmst_stex_tp": "KRX",
-            },
-        )
-        cash = _safe_signed_float(data.get("dnca_tot_amt"))
-        raw_positions = data.get("acnt_evlt_remn_indv_tot") or []
-        positions: list[Position] = []
-        total_stock_value = 0.0
-        for item in raw_positions:
-            qty = _safe_int(item.get("rmnd_qty"))
-            if qty <= 0:
-                continue
-            avg_price = _safe_abs_float(item.get("pur_pric"))
-            cur_price = _safe_abs_float(item.get("cur_prc"))
-            mkt_val = qty * cur_price
-            total_stock_value += mkt_val
-            positions.append(
-                Position(
-                    symbol=_normalize_symbol(item.get("stk_cd")),
-                    name=str(item.get("stk_nm", "")).strip(),
-                    quantity=qty,
-                    avg_price=avg_price,
-                    current_price=cur_price,
-                    market_value=round(mkt_val, 2),
-                    unrealized_pnl=_safe_signed_float(item.get("evltv_prft")),
-                    return_pct=_safe_signed_float(item.get("prft_rt")),
-                )
+        async with self._account_lock:
+            now_mono = time.monotonic()
+            if (
+                self._cached_account is not None
+                and (now_mono - self._account_cached_at) < 2.5
+            ):
+                return self._cached_account
+
+            data = await self._post_tr(
+                "/api/dostk/acnt",
+                "kt00018",
+                {
+                    "acnt_no": self._settings.kiwoom_account_no,
+                    "qry_tp": "1",
+                    "dmst_stex_tp": "KRX",
+                },
             )
+            if "dnca_tot_amt" in data:
+                cash = _safe_signed_float(data.get("dnca_tot_amt"))
+            else:
+                dep = await self._post_tr(
+                    "/api/dostk/acnt",
+                    "kt00001",
+                    {"qry_tp": "3"},
+                )
+                cash = _safe_signed_float(
+                    dep.get("ord_alow_amt")
+                    or dep.get("100stk_ord_alow_amt")
+                    or dep.get("entr")
+                )
 
-        raw_total = _safe_signed_float(data.get("tot_evlt_amt"), default=0.0)
-        total_equity = raw_total if raw_total > 0 else (cash + total_stock_value)
-        unrealized_pnl = _safe_signed_float(data.get("tot_evlt_pl"))
+            raw_positions = data.get("acnt_evlt_remn_indv_tot") or []
+            positions: list[Position] = []
+            total_stock_value = 0.0
+            for item in raw_positions:
+                qty = _safe_int(item.get("rmnd_qty"))
+                if qty <= 0:
+                    continue
+                avg_price = _safe_abs_float(item.get("pur_pric"))
+                cur_price = _safe_abs_float(item.get("cur_prc"))
+                mkt_val = qty * cur_price
+                total_stock_value += mkt_val
+                positions.append(
+                    Position(
+                        symbol=_normalize_symbol(item.get("stk_cd")),
+                        name=str(item.get("stk_nm", "")).strip(),
+                        quantity=qty,
+                        avg_price=avg_price,
+                        current_price=cur_price,
+                        market_value=round(mkt_val, 2),
+                        unrealized_pnl=_safe_signed_float(item.get("evltv_prft")),
+                        return_pct=_safe_signed_float(item.get("prft_rt")),
+                    )
+                )
 
-        today_kst = datetime.now(tz=KST).date().isoformat()
-        if today_kst not in self._daily_start_equity_by_day:
-            self._daily_start_equity_by_day[today_kst] = total_equity
-        daily_start = self._daily_start_equity_by_day[today_kst]
-        daily_pnl = total_equity - daily_start
-        daily_pnl_pct = (daily_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+            prsm_equity = _safe_signed_float(data.get("prsm_dpst_aset_amt"), default=0.0)
+            raw_tot_evlt = _safe_signed_float(data.get("tot_evlt_amt"), default=0.0)
+            if prsm_equity > 0:
+                total_equity = prsm_equity
+            elif "dnca_tot_amt" in data and raw_tot_evlt > 0:
+                total_equity = raw_tot_evlt
+            else:
+                total_equity = cash + total_stock_value
+            unrealized_pnl = _safe_signed_float(data.get("tot_evlt_pl"))
 
-        return AccountSummary(
-            account_no=self._settings.kiwoom_account_no,
-            cash=round(cash, 2),
-            total_equity=round(total_equity, 2),
-            daily_start_equity=round(daily_start, 2),
-            daily_pnl=round(daily_pnl, 2),
-            daily_pnl_pct=round(daily_pnl_pct, 2),
-            unrealized_pnl=round(unrealized_pnl, 2),
-            positions=positions,
-        )
+            today_kst = datetime.now(tz=KST).date().isoformat()
+            if today_kst not in self._daily_start_equity_by_day:
+                self._daily_start_equity_by_day[today_kst] = total_equity
+            daily_start = self._daily_start_equity_by_day[today_kst]
+            daily_pnl = total_equity - daily_start
+            daily_pnl_pct = (daily_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+
+            summary = AccountSummary(
+                account_no=self._settings.kiwoom_account_no,
+                cash=round(cash, 2),
+                total_equity=round(total_equity, 2),
+                daily_start_equity=round(daily_start, 2),
+                daily_pnl=round(daily_pnl, 2),
+                daily_pnl_pct=round(daily_pnl_pct, 2),
+                unrealized_pnl=round(unrealized_pnl, 2),
+                positions=positions,
+            )
+            self._cached_account = summary
+            self._account_cached_at = time.monotonic()
+            return summary
 
     async def get_daily_candles(self, symbol: str, days: int = 90) -> list[Candle]:
-        base_dt = datetime.now(tz=KST).strftime("%Y%m%d")
+        async with self._chart_lock:
+            now_mono = time.monotonic()
+            cached_entry = self._candle_cache.get(symbol)
+            if cached_entry is not None and (now_mono - cached_entry[0]) < 15.0:
+                all_candles = cached_entry[1]
+                return (
+                    [c.model_copy() for c in all_candles[-days:]]
+                    if days > 0
+                    else [c.model_copy() for c in all_candles]
+                )
+
+            base_dt = datetime.now(tz=KST).strftime("%Y%m%d")
+            data = await self._post_tr(
+                "/api/dostk/chart",
+                "ka10081",
+                {
+                    "stk_cd": symbol,
+                    "base_dt": base_dt,
+                    "upd_stkpc_tp": "1",
+                },
+            )
+            rows = data.get("stk_dt_pole_chart_qry") or []
+            all_candles = [
+                Candle(
+                    date=_format_krx_date(str(row.get("dt", ""))),
+                    open=_safe_abs_float(row.get("open_pric")),
+                    high=_safe_abs_float(row.get("high_pric")),
+                    low=_safe_abs_float(row.get("low_pric")),
+                    close=_safe_abs_float(row.get("cur_prc")),
+                    volume=_safe_int(row.get("trde_qty")),
+                )
+                for row in rows
+            ]
+            all_candles.sort(key=lambda c: c.date)
+            self._candle_cache[symbol] = (time.monotonic(), all_candles)
+
+            if all_candles and self._quotes.get(symbol, QuoteTick(
+                symbol=symbol, name=symbol, price=0.0, change=0.0, change_pct=0.0, volume=0
+            )).price == 0.0:
+                latest = all_candles[-1]
+                prev_close = all_candles[-2].close if len(all_candles) >= 2 else latest.open
+                change = latest.close - prev_close
+                change_pct = (change / prev_close * 100.0) if prev_close > 0 else 0.0
+                existing = self._quotes.get(symbol)
+                name = existing.name if existing else symbol
+                self._quotes[symbol] = QuoteTick(
+                    symbol=symbol,
+                    name=name,
+                    price=latest.close,
+                    change=round(change, 2),
+                    change_pct=round(change_pct, 2),
+                    volume=latest.volume,
+                    timestamp=utc_now_iso(),
+                )
+            selected = all_candles[-days:] if days > 0 else all_candles
+            return [c.model_copy() for c in selected]
+
+    async def fetch_quote(self, symbol: str) -> QuoteTick:
+        """Fetch latest stock quote via Kiwoom ka10001 TR and update quote cache."""
         data = await self._post_tr(
-            "/api/dostk/chart",
-            "ka10081",
-            {
-                "stk_cd": symbol,
-                "base_dt": base_dt,
-                "upd_stkpc_tp": "1",
-            },
+            "/api/dostk/stkinfo",
+            "ka10001",
+            {"stk_cd": symbol},
         )
-        rows = data.get("stk_dt_pole_chart_qry") or []
-        candles = [
-            Candle(
-                date=_format_krx_date(str(row.get("dt", ""))),
-                open=_safe_abs_float(row.get("open_pric")),
-                high=_safe_abs_float(row.get("high_pric")),
-                low=_safe_abs_float(row.get("low_pric")),
-                close=_safe_abs_float(row.get("cur_prc")),
-                volume=_safe_int(row.get("trde_qty")),
-            )
-            for row in rows
-        ]
-        candles.sort(key=lambda c: c.date)
-        if days > 0:
-            candles = candles[-days:]
-        if candles:
-            latest = candles[-1]
-            prev_close = candles[-2].close if len(candles) >= 2 else latest.open
-            change = latest.close - prev_close
-            change_pct = (change / prev_close * 100.0) if prev_close > 0 else 0.0
-            existing = self._quotes.get(symbol)
-            name = existing.name if existing else symbol
-            self._quotes[symbol] = QuoteTick(
-                symbol=symbol,
-                name=name,
-                price=latest.close,
-                change=round(change, 2),
-                change_pct=round(change_pct, 2),
-                volume=latest.volume,
-                timestamp=utc_now_iso(),
-            )
-        return candles
+        existing = self._quotes.get(symbol)
+        existing_name = existing.name if existing else symbol
+        name = str(data.get("stk_nm") or existing_name).strip()
+        price = _safe_abs_float(data.get("cur_prc"))
+        change = _safe_signed_float(data.get("pred_pre"))
+        change_pct = _safe_signed_float(data.get("flu_rt"))
+        volume = _safe_int(data.get("trde_qty"))
+        tick = QuoteTick(
+            symbol=symbol,
+            name=name,
+            price=price,
+            change=round(change, 2),
+            change_pct=round(change_pct, 2),
+            volume=volume,
+            timestamp=utc_now_iso(),
+        )
+        self._quotes[symbol] = tick
+        return tick
+
+    async def refresh_watchlist_quotes(self, ttl_seconds: float = 15.0) -> list[SymbolInfo]:
+        """Refresh watchlist quotes via ka10001 at most once per ttl_seconds."""
+        async with self._quote_refresh_lock:
+            now = time.monotonic()
+            if (now - self._last_quote_refresh_at) >= ttl_seconds:
+                for sym, _, _ in DEFAULT_WATCHLIST:
+                    try:
+                        await self.fetch_quote(sym)
+                    except KiwoomApiError:
+                        continue
+                if all(self._quotes[sym].price > 0 for sym, _, _ in DEFAULT_WATCHLIST):
+                    self._last_quote_refresh_at = time.monotonic()
+        return self.list_symbols()
 
     async def get_reference_price(self, symbol: str) -> float:
-        """Return cached quote price or fetch recent daily close for MARKET validation."""
+        """Fetch live quote (ka10001) or daily close fallback for MARKET validation."""
+        try:
+            quote = await self.fetch_quote(symbol)
+            if quote.price > 0:
+                return quote.price
+        except KiwoomApiError:
+            pass
         cached = self._quotes.get(symbol)
         if cached is not None and cached.price > 0:
             return cached.price
@@ -369,6 +489,7 @@ class KiwoomRestClient(BrokerClient):
             message=str(data.get("return_msg", "Submitted to Kiwoom")),
         )
         self._orders.appendleft(record)
+        self._account_cached_at = 0.0
         return record
 
     async def cancel_order(
@@ -402,7 +523,9 @@ class KiwoomRestClient(BrokerClient):
                 (updated if o.order_id == order_id else o for o in self._orders),
                 maxlen=200,
             )
+            self._account_cached_at = 0.0
             return updated
+        self._account_cached_at = 0.0
         return OrderRecord(
             order_id=order_id,
             symbol=target_symbol,
