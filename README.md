@@ -92,6 +92,23 @@ npm --prefix frontend run build
 
 ---
 
+## Vercel 통합 배포 (Vercel Services Beta)
+
+루트의 [vercel.json](vercel.json)이 `frontend`(Next.js)와 `backend`(Python FastAPI)를 하나의 Vercel 프로젝트로 묶어 `/api/v1/*` 및 `/ws/*` 요청을 백엔드로 라우팅합니다.
+
+1. Vercel **New Project** 화면에서 `Root Directory`를 `./` 그대로 두고 **Deploy**합니다.
+2. 별도 환경 변수가 없으면 자동으로 안전한 `BROKER_MODE=paper`(가상 시뮬레이션)로 동작합니다.
+3. 키움 모의투자(`mockapi.kiwoom.com`)를 연결하려면 Vercel **Environment Variables**에 아래 값을 추가하세요:
+   - `BROKER_MODE=kiwoom`
+   - `KIWOOM_ENV=mock`
+   - `LIVE_TRADING_ENABLED=false`
+   - `KIWOOM_APP_KEY=<모의투자 앱키>`
+   - `KIWOOM_SECRET_KEY=<모의투자 시크릿키>`
+   - `KIWOOM_ACCOUNT_NO=<계좌번호>`
+   - (외부 공개 시 권장) `API_AUTH_TOKEN=<강력한_토큰>` 및 `NEXT_PUBLIC_API_TOKEN=<동일_토큰>`
+
+---
+
 ## 프로젝트 문서 (ECC 산출물)
 
 - [Acceptance Brief](docs/acceptance-brief.md)

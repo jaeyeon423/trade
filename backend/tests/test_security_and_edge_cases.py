@@ -180,13 +180,19 @@ def test_api_auth_token_duplicate_order_and_cancel_open_limit_order() -> None:
 
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(
-                "/ws/live", headers={"Origin": "https://evil.example"}
+                "/ws/live",
+                headers={"Origin": "https://evil.example", "Host": "trade-preview.vercel.app"},
             ):
                 pass
 
+        # Same-origin Vercel preview/production host is allowed automatically
         with client.websocket_connect(
             "/ws/live",
-            headers={"Authorization": "Bearer super-secret-local-token"},
+            headers={
+                "Authorization": "Bearer super-secret-local-token",
+                "Origin": "https://trade-preview.vercel.app",
+                "Host": "trade-preview.vercel.app",
+            },
         ) as ws:
             snap = json.loads(ws.receive_text())
             assert snap["type"] == "snapshot"

@@ -1,7 +1,28 @@
 [project]
 name = "kiwoom-auto-trader-backend"
 version = "0.1.0"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.32,<1.0",
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.6,<3.0",
+    "httpx>=0.28,<1.0",
+    "websockets>=14.0,<16.0",
+    "pandas>=2.2.3,<3.0",
+    "numpy>=2.1,<3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "pytest-cov>=6.0,<7.0",
+    "ruff>=0.8,<1.0",
+]
+
+[tool.vercel]
+entrypoint = "app.main:app"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

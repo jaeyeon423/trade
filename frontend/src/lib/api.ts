@@ -12,13 +12,45 @@ import type {
   SymbolInfo,
 } from "@/lib/types";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-
-export const WS_LIVE_URL =
-  process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/live";
-
 const REQUEST_TIMEOUT_MS = 25_000;
+
+export function resolveApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (configured) return configured.replace(/\/$/, "");
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    const port = window.location.port;
+    if ((host === "localhost" || host === "127.0.0.1") && port === "3000") {
+      return "http://localhost:8000";
+    }
+    return "";
+  }
+  return "http://localhost:8000";
+}
+
+export function resolveWsLiveUrl(): string {
+  const token = process.env.NEXT_PUBLIC_API_TOKEN?.trim();
+  const configured = process.env.NEXT_PUBLIC_WS_URL?.trim();
+  let baseUrl: string;
+  if (configured) {
+    baseUrl = configured;
+  } else if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    const port = window.location.port;
+    if ((host === "localhost" || host === "127.0.0.1") && port === "3000") {
+      baseUrl = "ws://localhost:8000/ws/live";
+    } else {
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      baseUrl = `${wsProto}//${window.location.host}/ws/live`;
+    }
+  } else {
+    baseUrl = "ws://localhost:8000/ws/live";
+  }
+
+  if (!token) return baseUrl;
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${separator}token=${encodeURIComponent(token)}`;
+}
 
 interface FastApiErrorBody {
   detail?: string | Array<{ msg?: string }>;
@@ -43,6 +75,10 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
+  const apiToken = process.env.NEXT_PUBLIC_API_TOKEN?.trim();
+  if (apiToken) {
+    headers["Authorization"] = `Bearer ${apiToken}`;
+  }
 
   let signal = init?.signal;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -55,7 +91,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
+    const response = await fetch(`${resolveApiBaseUrl()}${path}`, {
       ...init,
       signal,
       headers: {

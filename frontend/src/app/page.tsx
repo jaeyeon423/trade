@@ -8,7 +8,7 @@ import { BacktestPanel } from "@/components/BacktestPanel";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
-import { WS_LIVE_URL, tradingApi } from "@/lib/api";
+import { resolveWsLiveUrl, tradingApi } from "@/lib/api";
 import type {
   AccountSummary,
   BacktestRequestPayload,
@@ -129,7 +129,7 @@ export default function DashboardPage() {
     const connect = () => {
       if (!active) return;
       try {
-        ws = new WebSocket(WS_LIVE_URL);
+        ws = new WebSocket(resolveWsLiveUrl());
         ws.onopen = () => {
           if (!active) {
             ws?.close();

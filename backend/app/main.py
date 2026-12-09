@@ -9,6 +9,7 @@ import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -91,6 +92,13 @@ def _is_ws_origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
     origin = websocket.headers.get("origin")
     if origin is None:
         # Non-browser clients / TestClient do not send an Origin header
+        return True
+    origin_host = (urlparse(origin).netloc or "").lower()
+    forwarded_host = (
+        (websocket.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+    )
+    req_host = (websocket.headers.get("host") or "").strip().lower()
+    if origin_host and origin_host in {h for h in (forwarded_host, req_host) if h}:
         return True
     return origin in settings.cors_origin_list
 
