@@ -28,3 +28,6 @@ frontend/.env.local
 .DS_Store
 *.swp
 *.swo
+
+# Local Mock Experiment Logs & Reports
+experiments/

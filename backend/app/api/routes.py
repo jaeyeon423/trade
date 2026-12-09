@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import secrets
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Requ
 from app.broker.base import BrokerError, OrderNotFoundError
 from app.broker.kiwoom_rest import KiwoomRestClient
 from app.config import LiveTradingDisabledError
+from app.experiment.manager import MockExperimentManager
 from app.models.schemas import (
     AccountSummary,
     BacktestRequest,
@@ -332,6 +333,16 @@ async def compare_strategies(
         return container.backtester.compare_strategies(df, payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get(
+    "/experiment/status",
+    dependencies=[Depends(require_api_auth)],
+)
+async def experiment_status(
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    return MockExperimentManager(settings=container.settings).get_status()
 
 
 async def _load_backtest_df(container: AppContainer, symbol: str, days: int) -> pd.DataFrame:

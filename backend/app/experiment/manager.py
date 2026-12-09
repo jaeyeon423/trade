@@ -1,0 +1,1224 @@
+"""Persistent 30-day Kiwoom mock-investment orchestrator, reviewer, and tuner."""
+
+from __future__ import annotations
+
+import math
+import os
+import statistics
+import tempfile
+from collections import Counter, defaultdict
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from app.backtest.engine import STRATEGY_LABELS, BacktestEngine, create_strategy
+from app.broker.base import BrokerClient, BrokerError
+from app.broker.kiwoom_rest import KiwoomRestClient
+from app.broker.paper_broker import PaperBroker
+from app.config import LiveTradingDisabledError, Settings
+from app.experiment.models import (
+    KOSPI8_NAME_MAP,
+    DailySnapshot,
+    ExperimentConfig,
+    ExperimentState,
+    TradeActionLog,
+    TuningRecord,
+)
+from app.models.schemas import (
+    AccountSummary,
+    BacktestRequest,
+    OrderRequest,
+    OrderSide,
+    OrderType,
+    StrategyCompareRequest,
+    StrategyName,
+    WalkForwardRequest,
+    WalkForwardResult,
+)
+from app.risk.manager import RiskManager, RiskViolationError
+from app.strategies.indicators import compute_atr, compute_sma
+
+KST = ZoneInfo("Asia/Seoul")
+DEFAULT_EXPERIMENT_DIR = (
+    Path(__file__).resolve().parents[3] / "experiments" / "mock-30d"
+)
+
+
+def assert_mock_only(settings: Settings) -> None:
+    """Enforce hard safety lock so autonomous experiments never touch live capital."""
+    if settings.kiwoom_env != "mock" or settings.live_trading_enabled:
+        raise LiveTradingDisabledError(
+            "30-day autonomous experiment requires KIWOOM_ENV=mock and "
+            "LIVE_TRADING_ENABLED=false."
+        )
+
+
+def is_krx_regular_hours(now_kst: datetime) -> bool:
+    """Return True during KRX weekday trading window (09:00..15:25 KST)."""
+    return now_kst.weekday() < 5 and (9, 0) <= (now_kst.hour, now_kst.minute) <= (15, 25)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _to_backtest_request(
+    config: ExperimentConfig, *, symbol: str, days: int = 240
+) -> BacktestRequest:
+    return BacktestRequest(
+        symbol=symbol,
+        strategy=config.strategy,
+        days=days,
+        initial_capital=10_000_000.0,
+        short_window=config.short_window,
+        long_window=config.long_window,
+        rsi_period=config.rsi_period,
+        rsi_oversold=config.rsi_oversold,
+        rsi_overbought=config.rsi_overbought,
+        breakout_k=config.breakout_k,
+        use_noise_filter=config.use_noise_filter,
+        momentum_window=config.momentum_window,
+        trend_ma_window=config.trend_ma_window,
+        use_regime_filter=config.use_regime_filter,
+        stop_loss_atr_mult=config.stop_loss_atr_mult,
+        trailing_stop_atr_mult=config.trailing_stop_atr_mult,
+        target_volatility_pct=config.target_volatility_pct,
+    )
+
+
+class MockExperimentManager:
+    """Coordinates morning trade sessions, evening EOD reviews, and guarded tuning."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        base_dir: Path | None = None,
+        broker: BrokerClient | None = None,
+    ) -> None:
+        self.settings = settings or Settings()
+        self.base_dir = base_dir or DEFAULT_EXPERIMENT_DIR
+        self._injected_broker = broker
+
+    @property
+    def config_path(self) -> Path:
+        return self.base_dir / "config.json"
+
+    @property
+    def state_path(self) -> Path:
+        return self.base_dir / "state.json"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.base_dir / "reports"
+
+    @property
+    def changelog_path(self) -> Path:
+        return self.base_dir / "CHANGELOG.md"
+
+    def _create_broker(self) -> tuple[BrokerClient, bool]:
+        if self._injected_broker is not None:
+            return self._injected_broker, False
+        if self.settings.broker_mode == "kiwoom":
+            return KiwoomRestClient(settings=self.settings), True
+        return PaperBroker(initial_cash=self.settings.initial_paper_cash), False
+
+    def load_or_init_config(self, now_kst: datetime | None = None) -> ExperimentConfig:
+        if self.config_path.exists():
+            return ExperimentConfig.model_validate_json(
+                self.config_path.read_text(encoding="utf-8")
+            )
+        ref_now = (now_kst or datetime.now(tz=KST)).astimezone(KST)
+        start = ref_now.date()
+        end = start + timedelta(days=30)
+        cfg = ExperimentConfig(start_date=start.isoformat(), end_date=end.isoformat())
+        self.save_config(cfg)
+        return cfg
+
+    def save_config(self, config: ExperimentConfig) -> None:
+        _atomic_write_text(self.config_path, config.model_dump_json(indent=2))
+
+    def load_state(self) -> ExperimentState:
+        if self.state_path.exists():
+            return ExperimentState.model_validate_json(
+                self.state_path.read_text(encoding="utf-8")
+            )
+        return ExperimentState()
+
+    def save_state(self, state: ExperimentState) -> None:
+        _atomic_write_text(self.state_path, state.model_dump_json(indent=2))
+
+    def _build_risk_manager(self) -> RiskManager:
+        return RiskManager(
+            max_single_order_krw=self.settings.max_single_order_krw,
+            max_daily_loss_pct=self.settings.max_daily_loss_pct,
+            max_position_weight_pct=self.settings.max_position_weight_pct,
+        )
+
+    @staticmethod
+    def _day_number(config: ExperimentConfig, today_iso: str) -> int:
+        start_d = date.fromisoformat(config.start_date)
+        cur_d = date.fromisoformat(today_iso)
+        return max(1, (cur_d - start_d).days + 1)
+
+    @staticmethod
+    def _log_action(
+        today: str,
+        symbol: str,
+        action: str,
+        *,
+        quantity: int = 0,
+        price: float = 0.0,
+        order_id: str = "",
+        detail: str = "",
+    ) -> TradeActionLog:
+        return TradeActionLog(
+            timestamp=datetime.now(tz=UTC).isoformat(),
+            date=today,
+            symbol=symbol,
+            symbol_name=KOSPI8_NAME_MAP.get(symbol, symbol),
+            action=action,
+            quantity=quantity,
+            price=round(price, 2),
+            order_id=order_id,
+            detail=detail,
+        )
+
+    async def _resolve_ref_price(
+        self, broker: BrokerClient, symbol: str, fallback_close: float
+    ) -> float:
+        if isinstance(broker, KiwoomRestClient):
+            try:
+                price = await broker.get_reference_price(symbol)
+                if price > 0:
+                    return price
+            except BrokerError:
+                return fallback_close
+        quote = broker.get_quote(symbol)
+        return quote.price if quote.price > 0 else fallback_close
+
+    async def run_trade_session(
+        self,
+        *,
+        dry_run: bool = False,
+        force_hours: bool = False,
+        now_kst: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Execute one morning/intraday trading pass with ATR stops & risk validation."""
+        assert_mock_only(self.settings)
+        now = (now_kst or datetime.now(tz=KST)).astimezone(KST)
+        today = now.date().isoformat()
+        config = self.load_or_init_config(now)
+        state = self.load_state()
+
+        if today > config.end_date:
+            return {
+                "status": "COMPLETED",
+                "date": today,
+                "experiment_id": config.experiment_id,
+                "message": f"30-day experiment ended on {config.end_date}.",
+            }
+
+        if not dry_run and not force_hours and not is_krx_regular_hours(now):
+            return {
+                "status": "OUTSIDE_MARKET_HOURS",
+                "date": today,
+                "time_kst": now.strftime("%H:%M:%S"),
+                "strategy": config.strategy.value,
+                "message": "KRX regular market hours (09:00-15:25 KST) inactive.",
+            }
+
+        broker, should_close = self._create_broker()
+        risk = self._build_risk_manager()
+        session_logs: list[TradeActionLog] = []
+
+        try:
+            account = await broker.get_account_summary()
+            if state.initial_equity <= 0 and account.total_equity > 0:
+                state.initial_equity = account.total_equity
+            if account.total_equity > state.peak_equity:
+                state.peak_equity = account.total_equity
+
+            for symbol in config.symbols:
+                try:
+                    candles = await broker.get_daily_candles(symbol, days=240)
+                except BrokerError as exc:
+                    session_logs.append(
+                        self._log_action(today, symbol, "ERROR", detail=str(exc))
+                    )
+                    continue
+
+                if len(candles) < 5:
+                    session_logs.append(
+                        self._log_action(
+                            today, symbol, "SKIP", detail="Insufficient candle history"
+                        )
+                    )
+                    continue
+
+                df = pd.DataFrame([c.model_dump() for c in candles])
+                state.benchmark_base_prices.setdefault(symbol, float(candles[-1].close))
+                ref_price = await self._resolve_ref_price(
+                    broker, symbol, float(candles[-1].close)
+                )
+
+                held = next((p for p in account.positions if p.symbol == symbol), None)
+
+                # 1) Protective ATR Stop-Loss / Trailing Stop check
+                if held is None or held.quantity <= 0:
+                    if not dry_run:
+                        state.position_peaks.pop(symbol, None)
+                elif config.stop_loss_atr_mult > 0 or config.trailing_stop_atr_mult > 0:
+                    atr_s = compute_atr(df, 14)
+                    atr_val = (
+                        float(atr_s.iloc[-1])
+                        if pd.notna(atr_s.iloc[-1]) and float(atr_s.iloc[-1]) > 0
+                        else ref_price * 0.02
+                    )
+                    peak = max(
+                        state.position_peaks.get(symbol, held.avg_price),
+                        held.avg_price,
+                        ref_price,
+                    )
+                    if not dry_run:
+                        state.position_peaks[symbol] = peak
+                    hard_stop = (
+                        held.avg_price - config.stop_loss_atr_mult * atr_val
+                        if config.stop_loss_atr_mult > 0
+                        else -1.0
+                    )
+                    trail_stop = (
+                        peak - config.trailing_stop_atr_mult * atr_val
+                        if config.trailing_stop_atr_mult > 0
+                        else -1.0
+                    )
+                    active_stop = max(hard_stop, trail_stop)
+                    if active_stop > 0 and ref_price <= active_stop:
+                        sell_key = f"{today}:{symbol}:SELL"
+                        if sell_key in state.executed_order_keys:
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    "SKIP_IDEMPOTENT",
+                                    detail=f"Already executed {sell_key}",
+                                )
+                            )
+                            continue
+                        stop_reason = (
+                            "TRAILING_STOP"
+                            if (
+                                config.trailing_stop_atr_mult > 0
+                                and trail_stop >= hard_stop
+                            )
+                            else "STOP_LOSS"
+                        )
+                        if dry_run:
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    f"DRY_RUN_{stop_reason}",
+                                    quantity=held.quantity,
+                                    price=ref_price,
+                                    detail=f"Stop triggered @ {active_stop:,.0f}",
+                                )
+                            )
+                            continue
+                        account, log_entry = await self._execute_order(
+                            broker=broker,
+                            risk=risk,
+                            account=account,
+                            today=today,
+                            symbol=symbol,
+                            side=OrderSide.SELL,
+                            quantity=held.quantity,
+                            ref_price=ref_price,
+                            action_label=stop_reason,
+                            idempotency_key=sell_key,
+                            state=state,
+                        )
+                        state.position_peaks.pop(symbol, None)
+                        session_logs.append(log_entry)
+                        continue
+
+                # 2) Evaluate strategy signal
+                bt_req = _to_backtest_request(config, symbol=symbol, days=len(df))
+                strategy = create_strategy(bt_req)
+                signals = strategy.generate_signals(df)
+                latest_signal = int(signals.iloc[-1])
+
+                if latest_signal == 0:
+                    session_logs.append(
+                        self._log_action(
+                            today,
+                            symbol,
+                            "HOLD",
+                            price=ref_price,
+                            detail=f"No signal ({config.strategy.value})",
+                        )
+                    )
+                    continue
+
+                if latest_signal == 1:
+                    if held is not None and held.quantity > 0:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_ALREADY_HELD",
+                                price=ref_price,
+                                detail=f"Holding {held.quantity} shares",
+                            )
+                        )
+                        continue
+                    buy_key = f"{today}:{symbol}:BUY"
+                    if buy_key in state.executed_order_keys:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_IDEMPOTENT",
+                                detail=f"Already executed {buy_key}",
+                            )
+                        )
+                        continue
+                    if config.use_regime_filter:
+                        regime_sma = compute_sma(df["close"], config.trend_ma_window)
+                        latest_sma = regime_sma.iloc[-1]
+                        if pd.notna(latest_sma) and ref_price < float(latest_sma):
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    "REGIME_BLOCKED",
+                                    price=ref_price,
+                                    detail=(
+                                        f"Close {ref_price:,.0f} < SMA"
+                                        f"{config.trend_ma_window} {float(latest_sma):,.0f}"
+                                    ),
+                                )
+                            )
+                            continue
+
+                    vol_s = df["close"].astype(float).pct_change().rolling(
+                        20, min_periods=10
+                    ).std(ddof=1) * math.sqrt(252.0)
+                    realized_vol = (
+                        float(vol_s.iloc[-1])
+                        if pd.notna(vol_s.iloc[-1]) and float(vol_s.iloc[-1]) > 0
+                        else 0.25
+                    )
+                    if config.target_volatility_pct > 0:
+                        alloc = min(
+                            1.0,
+                            max(
+                                0.25,
+                                (config.target_volatility_pct / 100.0)
+                                / max(realized_vol, 0.05),
+                            ),
+                        )
+                    else:
+                        alloc = 1.0
+                    target_notional = min(
+                        self.settings.max_single_order_krw,
+                        account.total_equity * (config.per_symbol_max_weight_pct / 100.0) * alloc,
+                        account.cash * 0.95,
+                    )
+                    qty = int(target_notional // ref_price) if ref_price > 0 else 0
+                    if qty <= 0:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_ZERO_QTY",
+                                price=ref_price,
+                                detail=f"Target notional {target_notional:,.0f} < share price",
+                            )
+                        )
+                        continue
+
+                    if dry_run:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "DRY_RUN_BUY",
+                                quantity=qty,
+                                price=ref_price,
+                                detail=f"Vol {realized_vol:.1%}, alloc {alloc:.2f}",
+                            )
+                        )
+                        continue
+
+                    account, log_entry = await self._execute_order(
+                        broker=broker,
+                        risk=risk,
+                        account=account,
+                        today=today,
+                        symbol=symbol,
+                        side=OrderSide.BUY,
+                        quantity=qty,
+                        ref_price=ref_price,
+                        action_label="ORDER_BUY",
+                        idempotency_key=buy_key,
+                        state=state,
+                    )
+                    if log_entry.action == "ORDER_BUY":
+                        state.position_peaks[symbol] = max(ref_price, log_entry.price)
+                    session_logs.append(log_entry)
+                else:
+                    if held is None or held.quantity <= 0:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_SELL",
+                                price=ref_price,
+                                detail="No position held",
+                            )
+                        )
+                        continue
+                    sell_key = f"{today}:{symbol}:SELL"
+                    if sell_key in state.executed_order_keys:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_IDEMPOTENT",
+                                detail=f"Already executed {sell_key}",
+                            )
+                        )
+                        continue
+                    if dry_run:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "DRY_RUN_SELL",
+                                quantity=held.quantity,
+                                price=ref_price,
+                                detail="Signal exit simulation",
+                            )
+                        )
+                        continue
+                    account, log_entry = await self._execute_order(
+                        broker=broker,
+                        risk=risk,
+                        account=account,
+                        today=today,
+                        symbol=symbol,
+                        side=OrderSide.SELL,
+                        quantity=held.quantity,
+                        ref_price=ref_price,
+                        action_label="ORDER_SELL",
+                        idempotency_key=sell_key,
+                        state=state,
+                    )
+                    if log_entry.action == "ORDER_SELL":
+                        state.position_peaks.pop(symbol, None)
+                    session_logs.append(log_entry)
+
+            if not dry_run:
+                state.trade_logs.extend(session_logs)
+                state.trade_logs = state.trade_logs[-500:]
+                self.save_state(state)
+
+            return {
+                "status": "DRY_RUN" if dry_run else "EXECUTED",
+                "date": today,
+                "day_number": self._day_number(config, today),
+                "strategy": config.strategy.value,
+                "account_equity": account.total_equity,
+                "cash": account.cash,
+                "actions": [log.model_dump() for log in session_logs],
+            }
+        finally:
+            if should_close and isinstance(broker, KiwoomRestClient):
+                await broker.aclose()
+
+    async def _execute_order(
+        self,
+        *,
+        broker: BrokerClient,
+        risk: RiskManager,
+        account: AccountSummary,
+        today: str,
+        symbol: str,
+        side: OrderSide,
+        quantity: int,
+        ref_price: float,
+        action_label: str,
+        idempotency_key: str,
+        state: ExperimentState,
+    ) -> tuple[AccountSummary, TradeActionLog]:
+        open_orders = await broker.list_orders()
+        client_order_id = f"exp-{today.replace('-', '')}-{symbol}-{uuid4().hex[:6]}"
+        order = OrderRequest(
+            symbol=symbol,
+            side=side,
+            order_type=OrderType.MARKET,
+            quantity=quantity,
+            client_order_id=client_order_id,
+        )
+        try:
+            risk.validate_order(
+                order,
+                reference_price=ref_price,
+                account=account,
+                open_orders=open_orders,
+            )
+            record = await broker.place_order(order)
+            state.executed_order_keys.append(idempotency_key)
+            state.executed_order_keys = state.executed_order_keys[-1000:]
+            updated_account = await broker.get_account_summary()
+            fill_px = record.filled_price if record.filled_price > 0 else ref_price
+            return updated_account, self._log_action(
+                today,
+                symbol,
+                action_label,
+                quantity=quantity,
+                price=fill_px,
+                order_id=record.order_id,
+                detail=record.message,
+            )
+        except (RiskViolationError, BrokerError) as exc:
+            return account, self._log_action(
+                today,
+                symbol,
+                "BLOCKED",
+                quantity=quantity,
+                price=ref_price,
+                detail=str(exc),
+            )
+
+    def _aggregate_universe_wf(
+        self,
+        engine: BacktestEngine,
+        frames: dict[str, pd.DataFrame],
+        config: ExperimentConfig,
+        target_strategy: StrategyName,
+    ) -> tuple[dict[str, Any], dict[str, float | int | bool]]:
+        results: list[WalkForwardResult] = []
+        last_fold_params: list[dict[str, float | int | bool]] = []
+        for sym, df in frames.items():
+            if len(df) < 90:
+                continue
+            wf_req = WalkForwardRequest(
+                symbol=sym,
+                strategy=target_strategy,
+                days=len(df),
+                n_splits=3,
+                short_window=config.short_window,
+                long_window=config.long_window,
+                rsi_period=config.rsi_period,
+                rsi_oversold=config.rsi_oversold,
+                rsi_overbought=config.rsi_overbought,
+                breakout_k=config.breakout_k,
+                use_noise_filter=config.use_noise_filter,
+                momentum_window=config.momentum_window,
+                trend_ma_window=config.trend_ma_window,
+                use_regime_filter=config.use_regime_filter,
+                stop_loss_atr_mult=config.stop_loss_atr_mult,
+                trailing_stop_atr_mult=config.trailing_stop_atr_mult,
+                target_volatility_pct=config.target_volatility_pct,
+            )
+            wf = engine.run_walk_forward(df, wf_req)
+            results.append(wf)
+            if wf.folds:
+                last_fold_params.append(wf.folds[-1].selected_params)
+
+        if not results:
+            return (
+                {
+                    "strategy": target_strategy.value,
+                    "avg_is_sharpe": 0.0,
+                    "avg_oos_sharpe": 0.0,
+                    "avg_oos_return_pct": 0.0,
+                    "worst_oos_mdd_pct": 0.0,
+                    "overfit_risk": "HIGH",
+                },
+                {},
+            )
+
+        avg_is = sum(r.avg_in_sample_sharpe for r in results) / len(results)
+        avg_oos = sum(r.avg_out_of_sample_sharpe for r in results) / len(results)
+        avg_ret = sum(r.combined_oos_return_pct for r in results) / len(results)
+        worst_mdd = max(r.worst_oos_mdd_pct for r in results)
+        risk_counts = Counter(r.overfit_risk for r in results)
+        if risk_counts["HIGH"] >= len(results) / 2 or avg_oos <= 0.0:
+            consensus_risk = "HIGH"
+        elif avg_oos >= 0.5 and avg_ret > 0.0:
+            consensus_risk = "LOW"
+        else:
+            consensus_risk = "MODERATE"
+
+        consensus_params: dict[str, float | int | bool] = {}
+        if last_fold_params:
+            keys = sorted({k for p in last_fold_params for k in p})
+            for k in keys:
+                vals = [p[k] for p in last_fold_params if k in p]
+                if not vals:
+                    continue
+                if isinstance(vals[0], bool):
+                    true_cnt = sum(1 for v in vals if v is True)
+                    consensus_params[k] = true_cnt >= len(vals) / 2
+                elif all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+                    consensus_params[k] = int(round(statistics.median([int(v) for v in vals])))
+                else:
+                    consensus_params[k] = round(
+                        float(statistics.median([float(v) for v in vals])), 2
+                    )
+
+        return (
+            {
+                "strategy": target_strategy.value,
+                "avg_is_sharpe": round(avg_is, 2),
+                "avg_oos_sharpe": round(avg_oos, 2),
+                "avg_oos_return_pct": round(avg_ret, 2),
+                "worst_oos_mdd_pct": round(worst_mdd, 2),
+                "overfit_risk": consensus_risk,
+            },
+            consensus_params,
+        )
+
+    def _apply_guarded_tuning(
+        self,
+        *,
+        today: str,
+        config: ExperimentConfig,
+        state: ExperimentState,
+        daily_return_pct: float,
+        mdd_pct: float,
+        ranked_strategies: list[dict[str, Any]],
+        cur_wf: dict[str, Any],
+        cur_params: dict[str, float | int | bool],
+        top_wf: dict[str, Any],
+        top_params: dict[str, float | int | bool],
+    ) -> TuningRecord:
+        prev_strategy = config.strategy
+        changes: dict[str, dict[str, Any]] = {}
+
+        if not config.auto_tune or not ranked_strategies:
+            return TuningRecord(
+                date=today,
+                action="KEEP",
+                previous_strategy=prev_strategy,
+                new_strategy=config.strategy,
+                reason="자동 튜닝 비활성화 또는 비교 데이터 부족으로 기존 설정을 유지합니다.",
+                evidence_oos_sharpe=float(cur_wf.get("avg_oos_sharpe", 0.0)),
+                evidence_overfit_risk=str(cur_wf.get("overfit_risk", "HIGH")),
+            )
+
+        # Rule 1: Drawdown defense tightening takes highest priority
+        if mdd_pct >= 5.0 or daily_return_pct <= -2.0:
+            new_vol = max(10.0, config.target_volatility_pct - 2.0)
+            new_sl = max(1.5, min(config.stop_loss_atr_mult, 1.5))
+            if new_vol != config.target_volatility_pct:
+                changes["target_volatility_pct"] = {
+                    "from": config.target_volatility_pct,
+                    "to": new_vol,
+                }
+                config.target_volatility_pct = new_vol
+            if new_sl != config.stop_loss_atr_mult:
+                changes["stop_loss_atr_mult"] = {
+                    "from": config.stop_loss_atr_mult,
+                    "to": new_sl,
+                }
+                config.stop_loss_atr_mult = new_sl
+            if not config.use_regime_filter:
+                changes["use_regime_filter"] = {"from": False, "to": True}
+                config.use_regime_filter = True
+
+            return TuningRecord(
+                date=today,
+                action="DEFENSE_TIGHTEN" if changes else "KEEP",
+                previous_strategy=prev_strategy,
+                new_strategy=config.strategy,
+                changes=changes,
+                reason=(
+                    f"손실/낙폭 방어 발동 (MDD {mdd_pct:.2f}%, 일간 {daily_return_pct:+.2f}%): "
+                    f"변동성 타겟·ATR 손절을 보수적으로 축소했습니다."
+                ),
+                evidence_oos_sharpe=float(cur_wf.get("avg_oos_sharpe", 0.0)),
+                evidence_overfit_risk=str(cur_wf.get("overfit_risk", "MODERATE")),
+            )
+
+        # Rule 2: Guarded strategy switch (cooldown + non-HIGH OOS + >= +0.25 OOS Sharpe gain)
+        top_strategy = StrategyName(str(ranked_strategies[0]["strategy"]))
+        cooldown_ok = True
+        if state.last_strategy_switch_date:
+            days_since = (
+                date.fromisoformat(today) - date.fromisoformat(state.last_strategy_switch_date)
+            ).days
+            cooldown_ok = days_since >= config.min_days_between_strategy_switch
+
+        cur_oos_sharpe = float(cur_wf.get("avg_oos_sharpe", 0.0))
+        top_oos_sharpe = float(top_wf.get("avg_oos_sharpe", 0.0))
+        top_risk = str(top_wf.get("overfit_risk", "HIGH"))
+
+        if (
+            cooldown_ok
+            and top_strategy != config.strategy
+            and top_risk != "HIGH"
+            and top_oos_sharpe >= cur_oos_sharpe + 0.25
+        ):
+            changes["strategy"] = {"from": config.strategy.value, "to": top_strategy.value}
+            config.strategy = top_strategy
+            state.last_strategy_switch_date = today
+            self._apply_param_updates(config, top_params, changes)
+            return TuningRecord(
+                date=today,
+                action="SWITCH_STRATEGY",
+                previous_strategy=prev_strategy,
+                new_strategy=config.strategy,
+                changes=changes,
+                reason=(
+                    f"8종목 Walk-Forward 검증 통과 ({top_strategy.value}: OOS 샤프 "
+                    f"{top_oos_sharpe:.2f} vs 기존 {cur_oos_sharpe:.2f}, 위험 {top_risk})로 "
+                    f"전략을 전환했습니다."
+                ),
+                evidence_oos_sharpe=top_oos_sharpe,
+                evidence_overfit_risk=top_risk,
+            )
+
+        # Rule 3: Bounded parameter tuning for current strategy if OOS passes
+        cur_risk = str(cur_wf.get("overfit_risk", "HIGH"))
+        if cur_risk != "HIGH" and cur_oos_sharpe > 0.0 and cur_params:
+            self._apply_param_updates(config, cur_params, changes)
+            if changes:
+                return TuningRecord(
+                    date=today,
+                    action="TUNE_PARAMS",
+                    previous_strategy=prev_strategy,
+                    new_strategy=config.strategy,
+                    changes=changes,
+                    reason=(
+                        f"현 전략({config.strategy.value}) OOS 샤프 {cur_oos_sharpe:.2f} "
+                        f"({cur_risk}) 검증 하에 컨센서스 파라미터를 미세 조정했습니다."
+                    ),
+                    evidence_oos_sharpe=cur_oos_sharpe,
+                    evidence_overfit_risk=cur_risk,
+                )
+
+        # Rule 4: Keep current config (avoid overfitting / whipsaw)
+        reason = (
+            f"기존 설정 유지 — 현 OOS 샤프 {cur_oos_sharpe:.2f}({cur_risk}), "
+            f"1위 후보({top_strategy.value}) OOS 샤프 {top_oos_sharpe:.2f}({top_risk})."
+        )
+        if not cooldown_ok:
+            reason += f" 전략 교체 쿨다운({config.min_days_between_strategy_switch}일) 대기 중."
+        elif top_strategy != config.strategy and top_risk == "HIGH":
+            reason += " 과최적화 위험(HIGH) 전략으로의 교체를 차단했습니다."
+        return TuningRecord(
+            date=today,
+            action="KEEP",
+            previous_strategy=prev_strategy,
+            new_strategy=config.strategy,
+            reason=reason,
+            evidence_oos_sharpe=cur_oos_sharpe,
+            evidence_overfit_risk=cur_risk,
+        )
+
+    @staticmethod
+    def _apply_param_updates(
+        config: ExperimentConfig,
+        params: dict[str, float | int | bool],
+        changes: dict[str, dict[str, Any]],
+    ) -> None:
+        bounds: dict[str, tuple[float, float]] = {
+            "breakout_k": (0.3, 0.8),
+            "short_window": (3, 30),
+            "long_window": (12, 90),
+            "momentum_window": (20, 120),
+            "trend_ma_window": (20, 120),
+            "rsi_oversold": (20.0, 45.0),
+            "rsi_overbought": (60.0, 80.0),
+        }
+        candidate_short = int(params.get("short_window", config.short_window))
+        candidate_long = int(params.get("long_window", config.long_window))
+        if candidate_short >= candidate_long:
+            return
+
+        for key, raw_val in params.items():
+            if not hasattr(config, key):
+                continue
+            if isinstance(raw_val, bool):
+                if getattr(config, key) != raw_val:
+                    changes[key] = {"from": getattr(config, key), "to": raw_val}
+                    setattr(config, key, raw_val)
+            elif key in bounds:
+                lo, hi = bounds[key]
+                cur_val = getattr(config, key)
+                if isinstance(cur_val, int) and not isinstance(cur_val, bool):
+                    clamped: int | float = int(max(lo, min(hi, round(float(raw_val)))))
+                else:
+                    clamped = round(max(float(lo), min(float(hi), float(raw_val))), 2)
+                if cur_val != clamped:
+                    changes[key] = {"from": cur_val, "to": clamped}
+                    setattr(config, key, clamped)
+
+    async def run_review_and_improve(
+        self,
+        *,
+        now_kst: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate EOD PnL, verify 8 stocks via Walk-Forward, tune safely, and write report."""
+        assert_mock_only(self.settings)
+        now = (now_kst or datetime.now(tz=KST)).astimezone(KST)
+        today = now.date().isoformat()
+        config = self.load_or_init_config(now)
+        state = self.load_state()
+        broker, should_close = self._create_broker()
+        engine = BacktestEngine()
+
+        try:
+            account = await broker.get_account_summary()
+            if state.initial_equity <= 0 and account.total_equity > 0:
+                state.initial_equity = account.total_equity
+            if account.total_equity > state.peak_equity:
+                state.peak_equity = account.total_equity
+
+            frames: dict[str, pd.DataFrame] = {}
+            bm_returns: list[float] = []
+            for sym in config.symbols:
+                try:
+                    candles = await broker.get_daily_candles(sym, days=240)
+                except BrokerError:
+                    continue
+                if not candles:
+                    continue
+                df = pd.DataFrame([c.model_dump() for c in candles])
+                frames[sym] = df
+                latest_close = float(candles[-1].close)
+                base_p = state.benchmark_base_prices.setdefault(sym, latest_close)
+                if base_p > 0:
+                    bm_returns.append((latest_close / base_p - 1.0) * 100.0)
+
+            prior_snapshots = [s for s in state.daily_snapshots if s.date < today]
+            prev_equity = (
+                prior_snapshots[-1].total_equity
+                if prior_snapshots
+                else (state.initial_equity or account.total_equity)
+            )
+            daily_return_pct = (
+                (account.total_equity - prev_equity) / prev_equity * 100.0
+                if prev_equity > 0
+                else 0.0
+            )
+            cum_return_pct = (
+                (account.total_equity - state.initial_equity) / state.initial_equity * 100.0
+                if state.initial_equity > 0
+                else 0.0
+            )
+            benchmark_cum_pct = sum(bm_returns) / len(bm_returns) if bm_returns else 0.0
+            alpha_pct = cum_return_pct - benchmark_cum_pct
+            mdd_pct = (
+                (state.peak_equity - account.total_equity) / state.peak_equity * 100.0
+                if state.peak_equity > 0
+                else 0.0
+            )
+
+            # Aggregate 4-strategy comparison across KOSPI 8 universe
+            strat_buckets: dict[StrategyName, list[Any]] = defaultdict(list)
+            for sym, df in frames.items():
+                if len(df) < 60:
+                    continue
+                cmp_res = engine.compare_strategies(
+                    df,
+                    StrategyCompareRequest(
+                        symbol=sym,
+                        days=len(df),
+                        use_regime_filter=config.use_regime_filter,
+                        stop_loss_atr_mult=config.stop_loss_atr_mult,
+                        trailing_stop_atr_mult=config.trailing_stop_atr_mult,
+                        target_volatility_pct=config.target_volatility_pct,
+                    ),
+                )
+                for entry in cmp_res.entries:
+                    strat_buckets[entry.strategy].append(entry)
+
+            ranked_strategies: list[dict[str, Any]] = []
+            for strat, entries in strat_buckets.items():
+                n = len(entries)
+                ranked_strategies.append(
+                    {
+                        "strategy": strat.value,
+                        "label": STRATEGY_LABELS[strat],
+                        "avg_return_pct": round(sum(e.total_return_pct for e in entries) / n, 2),
+                        "avg_excess_pct": round(sum(e.excess_return_pct for e in entries) / n, 2),
+                        "avg_mdd_pct": round(sum(e.max_drawdown_pct for e in entries) / n, 2),
+                        "avg_sharpe": round(sum(e.sharpe_ratio for e in entries) / n, 2),
+                        "avg_score": round(sum(e.score for e in entries) / n, 3),
+                    }
+                )
+            ranked_strategies.sort(key=lambda r: r["avg_score"], reverse=True)
+
+            cur_wf, cur_params = self._aggregate_universe_wf(
+                engine, frames, config, config.strategy
+            )
+            if ranked_strategies and ranked_strategies[0]["strategy"] != config.strategy.value:
+                top_strat = StrategyName(str(ranked_strategies[0]["strategy"]))
+                top_wf, top_params = self._aggregate_universe_wf(
+                    engine, frames, config, top_strat
+                )
+            else:
+                top_wf, top_params = cur_wf, cur_params
+
+            tuning = self._apply_guarded_tuning(
+                today=today,
+                config=config,
+                state=state,
+                daily_return_pct=round(daily_return_pct, 2),
+                mdd_pct=round(mdd_pct, 2),
+                ranked_strategies=ranked_strategies,
+                cur_wf=cur_wf,
+                cur_params=cur_params,
+                top_wf=top_wf,
+                top_params=top_params,
+            )
+
+            trades_today = sum(
+                1
+                for log in state.trade_logs
+                if log.date == today
+                and log.action in {"ORDER_BUY", "ORDER_SELL", "STOP_LOSS", "TRAILING_STOP"}
+            )
+            snapshot = DailySnapshot(
+                date=today,
+                day_number=self._day_number(config, today),
+                strategy=tuning.previous_strategy,
+                total_equity=round(account.total_equity, 2),
+                cash=round(account.cash, 2),
+                unrealized_pnl=round(account.unrealized_pnl, 2),
+                daily_return_pct=round(daily_return_pct, 2),
+                cumulative_return_pct=round(cum_return_pct, 2),
+                benchmark_cum_return_pct=round(benchmark_cum_pct, 2),
+                alpha_pct=round(alpha_pct, 2),
+                mdd_pct=round(mdd_pct, 2),
+                open_positions_count=len(account.positions),
+                trades_today=trades_today,
+            )
+
+            state.daily_snapshots = [s for s in state.daily_snapshots if s.date != today]
+            state.daily_snapshots.append(snapshot)
+            state.daily_snapshots.sort(key=lambda s: s.date)
+
+            state.tuning_history = [t for t in state.tuning_history if t.date != today]
+            state.tuning_history.append(tuning)
+            state.tuning_history.sort(key=lambda t: t.date)
+
+            self.save_config(config)
+            self.save_state(state)
+
+            report_path = self.reports_dir / f"{today}.md"
+            report_md = self._render_daily_report(
+                config=config,
+                account=account,
+                snapshot=snapshot,
+                today_logs=[log for log in state.trade_logs if log.date == today],
+                ranked_strategies=ranked_strategies,
+                cur_wf=cur_wf,
+                top_wf=top_wf,
+                tuning=tuning,
+            )
+            _atomic_write_text(report_path, report_md)
+            self._upsert_changelog(snapshot, tuning)
+
+            return {
+                "status": "REVIEWED",
+                "date": today,
+                "day_number": snapshot.day_number,
+                "snapshot": snapshot.model_dump(),
+                "tuning": tuning.model_dump(),
+                "ranked_strategies": ranked_strategies,
+                "report_path": str(report_path),
+            }
+        finally:
+            if should_close and isinstance(broker, KiwoomRestClient):
+                await broker.aclose()
+
+    def _upsert_changelog(self, snapshot: DailySnapshot, tuning: TuningRecord) -> None:
+        header = (
+            "# 30일 키움 모의투자 전략 변경 이력\n\n"
+            "| 날짜 | Day | 전략 | 누적 수익률 | B&H 대비 Alpha | MDD | 결정 | 사유 |\n"
+            "| --- | ---: | --- | ---: | ---: | ---: | --- | --- |\n"
+        )
+        new_row = (
+            f"| {snapshot.date} | {snapshot.day_number}/30 | {tuning.new_strategy.value} | "
+            f"{snapshot.cumulative_return_pct:+.2f}% | {snapshot.alpha_pct:+.2f}%p | "
+            f"-{snapshot.mdd_pct:.2f}% | {tuning.action} | {tuning.reason} |"
+        )
+        existing_rows: list[str] = []
+        if self.changelog_path.exists():
+            for line in self.changelog_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("| 20") and not line.startswith(f"| {snapshot.date} |"):
+                    existing_rows.append(line)
+        existing_rows.append(new_row)
+        _atomic_write_text(self.changelog_path, header + "\n".join(existing_rows) + "\n")
+
+    @staticmethod
+    def _render_daily_report(
+        *,
+        config: ExperimentConfig,
+        account: AccountSummary,
+        snapshot: DailySnapshot,
+        today_logs: list[TradeActionLog],
+        ranked_strategies: list[dict[str, Any]],
+        cur_wf: dict[str, Any],
+        top_wf: dict[str, Any],
+        tuning: TuningRecord,
+    ) -> str:
+        lines: list[str] = [
+            (
+                f"# 키움 모의투자 일일 검증·개선 보고서 "
+                f"({snapshot.date}, Day {snapshot.day_number}/30)"
+            ),
+            "",
+            "- **안전 모드**: `KIWOOM_ENV=mock` (실거래 차단)",
+            f"- **총 평가자산**: {snapshot.total_equity:,.0f}원 (예수금 {snapshot.cash:,.0f}원)",
+            (
+                f"- **일간 수익률**: {snapshot.daily_return_pct:+.2f}% | "
+                f"**누적 수익률**: {snapshot.cumulative_return_pct:+.2f}%"
+            ),
+            (
+                f"- **8종목 단순보유(B&H) 대비**: {snapshot.benchmark_cum_return_pct:+.2f}% "
+                f"(초과수익 {snapshot.alpha_pct:+.2f}%p)"
+            ),
+            (
+                f"- **최대 낙폭(MDD)**: -{snapshot.mdd_pct:.2f}% | "
+                f"**보유 종목 수**: {snapshot.open_positions_count}개"
+            ),
+            "",
+            "## 1. 보유 포지션 현황",
+        ]
+        if account.positions:
+            lines.extend(
+                [
+                    "| 종목 | 수량 | 평균단가 | 현재가 | 평가손익 (수익률) |",
+                    "| --- | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for p in account.positions:
+                lines.append(
+                    f"| {p.name} ({p.symbol}) | {p.quantity}주 | {p.avg_price:,.0f}원 | "
+                    f"{p.current_price:,.0f}원 | "
+                    f"{p.unrealized_pnl:+,.0f}원 ({p.return_pct:+.2f}%) |"
+                )
+        else:
+            lines.append("- 현재 보유 중인 종목이 없습니다 (전액 예수금).")
+
+        lines.extend(["", "## 2. 당일 매매·방어 로그"])
+        if today_logs:
+            for log in today_logs:
+                lines.append(
+                    f"- [{log.symbol_name}({log.symbol})] `{log.action}` "
+                    f"qty={log.quantity} @ {log.price:,.0f}원 — {log.detail}"
+                )
+        else:
+            lines.append("- 당일 기록된 매매 실행 로그가 없습니다.")
+
+        lines.extend(
+            [
+                "",
+                "## 3. 8종목 4대 전략 비교 & Walk-Forward 검증",
+                "| 순위 | 전략 | 평균 수익률 | B&H 대비 Alpha | 평균 MDD | 평균 샤프 | 종합 점수 |",
+                "| ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for idx, row in enumerate(ranked_strategies, start=1):
+            lines.append(
+                f"| {idx} | {row['label']} (`{row['strategy']}`) | {row['avg_return_pct']:+.2f}% | "
+                f"{row['avg_excess_pct']:+.2f}%p | -{row['avg_mdd_pct']:.2f}% | "
+                f"{row['avg_sharpe']:.2f} | {row['avg_score']:.3f} |"
+            )
+
+        lines.extend(
+            [
+                "",
+                f"- **현재 전략 Walk-Forward (`{cur_wf.get('strategy')}`)**: "
+                f"IS 샤프 `{cur_wf.get('avg_is_sharpe')}` → "
+                f"OOS 샤프 `{cur_wf.get('avg_oos_sharpe')}`, "
+                f"위험도 `{cur_wf.get('overfit_risk')}`",
+                f"- **1위 후보 Walk-Forward (`{top_wf.get('strategy')}`)**: "
+                f"IS 샤프 `{top_wf.get('avg_is_sharpe')}` → "
+                f"OOS 샤프 `{top_wf.get('avg_oos_sharpe')}`, "
+                f"위험도 `{top_wf.get('overfit_risk')}`",
+                "",
+                "## 4. 전략/수치 자율 개선 결정",
+                (
+                    f"- **결정**: `{tuning.action}` "
+                    f"(`{tuning.previous_strategy.value}` → `{tuning.new_strategy.value}`)"
+                ),
+                f"- **판단 근거**: {tuning.reason}",
+            ]
+        )
+        if tuning.changes:
+            lines.append("- **파라미터 변경 내역**:")
+            for k, diff in tuning.changes.items():
+                lines.append(f"  - `{k}`: `{diff['from']}` → `{diff['to']}`")
+        else:
+            lines.append("- **파라미터 변경 내역**: 변경 없음 (기존 가드 수치 유지)")
+
+        lines.extend(
+            [
+                "",
+                "## 5. 다음 거래일 운용 설정",
+                (
+                    f"- 활성 전략: `{config.strategy.value}` | "
+                    f"하락장 필터: `{config.use_regime_filter}` | "
+                    f"ATR 손절/트레일링: `{config.stop_loss_atr_mult}x / "
+                    f"{config.trailing_stop_atr_mult}x` | "
+                    f"변동성 타겟: `{config.target_volatility_pct}%`"
+                ),
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    def get_status(self) -> dict[str, Any]:
+        """Return read-only experiment status without mutating disk."""
+        if not self.config_path.exists():
+            return {
+                "initialized": False,
+                "experiment_id": "mock-30d",
+                "mock_only": self.settings.kiwoom_env == "mock"
+                and not self.settings.live_trading_enabled,
+            }
+        config = ExperimentConfig.model_validate_json(
+            self.config_path.read_text(encoding="utf-8")
+        )
+        state = self.load_state()
+        latest_snapshot = state.daily_snapshots[-1] if state.daily_snapshots else None
+        latest_tuning = state.tuning_history[-1] if state.tuning_history else None
+        latest_report = (
+            str(self.reports_dir / f"{latest_snapshot.date}.md")
+            if latest_snapshot is not None
+            else None
+        )
+        return {
+            "initialized": True,
+            "experiment_id": config.experiment_id,
+            "mock_only": self.settings.kiwoom_env == "mock"
+            and not self.settings.live_trading_enabled,
+            "start_date": config.start_date,
+            "end_date": config.end_date,
+            "days_recorded": len(state.daily_snapshots),
+            "total_days": 30,
+            "config": config.model_dump(),
+            "latest_snapshot": latest_snapshot.model_dump() if latest_snapshot else None,
+            "latest_tuning": latest_tuning.model_dump() if latest_tuning else None,
+            "latest_report_path": latest_report,
+        }

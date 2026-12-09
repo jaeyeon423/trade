@@ -36,6 +36,10 @@ DEFAULT_WATCHLIST: tuple[tuple[str, str, str], ...] = (
     ("000660", "SK하이닉스", "KOSPI"),
     ("035420", "NAVER", "KOSPI"),
     ("035720", "카카오", "KOSPI"),
+    ("005380", "현대차", "KOSPI"),
+    ("000270", "기아", "KOSPI"),
+    ("105560", "KB금융", "KOSPI"),
+    ("068270", "셀트리온", "KOSPI"),
 )
 
 

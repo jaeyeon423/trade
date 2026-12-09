@@ -251,7 +251,16 @@ export default function DashboardPage() {
       } else {
         const started = await tradingApi.startBot({
           strategy: botStrategy,
-          symbols: ["005930", "000660", "035420", "035720"],
+          symbols: [
+            "005930",
+            "000660",
+            "035420",
+            "035720",
+            "005380",
+            "000270",
+            "105560",
+            "068270",
+          ],
           order_qty: 2,
           interval_seconds: 5,
           short_window: 5,
