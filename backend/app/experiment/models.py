@@ -38,6 +38,8 @@ class ExperimentConfig(BaseModel):
     momentum_window: int = Field(default=60, ge=10, le=250)
     trend_ma_window: int = Field(default=60, ge=5, le=250)
     use_regime_filter: bool = True
+    use_global_intel: bool = True
+    use_investor_flow: bool = True
     stop_loss_atr_mult: float = Field(default=2.0, ge=0.0, le=10.0)
     trailing_stop_atr_mult: float = Field(default=2.5, ge=0.0, le=10.0)
     target_volatility_pct: float = Field(default=15.0, ge=0.0, le=100.0)

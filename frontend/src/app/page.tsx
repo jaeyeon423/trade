@@ -5,6 +5,7 @@ import { RefreshCw } from "lucide-react";
 
 import { AccountOverview } from "@/components/AccountOverview";
 import { BacktestPanel, type AppliedBotConfig } from "@/components/BacktestPanel";
+import { GlobalIntelCard } from "@/components/GlobalIntelCard";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
@@ -15,6 +16,7 @@ import type {
   BacktestResult,
   BotStatus,
   Candle,
+  GlobalIntelSnapshot,
   HealthResponse,
   LiveSnapshotMessage,
   OrderRecord,
@@ -69,6 +71,8 @@ export default function DashboardPage() {
   const [botStopLossAtr, setBotStopLossAtr] = useState(2.0);
   const [botTrailingAtr, setBotTrailingAtr] = useState(2.5);
   const [botTargetVol, setBotTargetVol] = useState(15);
+  const [botGlobalIntel, setBotGlobalIntel] = useState(true);
+  const [marketIntel, setMarketIntel] = useState<GlobalIntelSnapshot | null>(null);
 
   const selectedSymbolRef = useRef(selectedSymbol);
   selectedSymbolRef.current = selectedSymbol;
@@ -77,7 +81,7 @@ export default function DashboardPage() {
 
   const loadAllRest = useCallback(async (symbolToLoad: string, signal?: AbortSignal) => {
     try {
-      const [h, syms, acc, ch, ords, bt, rk] = await Promise.all([
+      const [h, syms, acc, ch, ords, bt, rk, intelSnap] = await Promise.all([
         tradingApi.getHealth(signal),
         tradingApi.getSymbols(signal),
         tradingApi.getAccount(signal),
@@ -85,6 +89,7 @@ export default function DashboardPage() {
         tradingApi.getOrders(signal),
         tradingApi.getBotStatus(signal),
         tradingApi.getRiskStatus(signal),
+        tradingApi.getMarketIntel(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
       setHealth(h);
@@ -94,6 +99,7 @@ export default function DashboardPage() {
       setOrders(ords);
       setBot(bt);
       setRisk(rk);
+      if (intelSnap) setMarketIntel(intelSnap);
       setBackendError(null);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -273,6 +279,7 @@ export default function DashboardPage() {
           momentum_window: 60,
           trend_ma_window: 60,
           use_regime_filter: botRegimeFilter,
+          use_global_intel: botGlobalIntel,
           stop_loss_atr_mult: botStopLossAtr,
           trailing_stop_atr_mult: botTrailingAtr,
           target_volatility_pct: botTargetVol,
@@ -384,6 +391,7 @@ export default function DashboardPage() {
         {activeTab === "terminal" ? (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <div className="space-y-5 lg:col-span-8">
+              <GlobalIntelCard intel={marketIntel} />
               <AccountOverview
                 account={account}
                 onSelectSymbol={setSelectedSymbol}
@@ -418,6 +426,13 @@ export default function DashboardPage() {
                       className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
                     >
                       하락장 필터 {botRegimeFilter ? "끄기" : "켜기"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBotGlobalIntel((prev) => !prev)}
+                      className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                    >
+                      해외뉴스·수급 필터 {botGlobalIntel ? "끄기" : "켜기"}
                     </button>
                     <select
                       aria-label="자동매매 전략"

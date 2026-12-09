@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AccountOverview } from "@/components/AccountOverview";
 import { BacktestPanel } from "@/components/BacktestPanel";
+import { GlobalIntelCard } from "@/components/GlobalIntelCard";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
@@ -11,6 +12,7 @@ import type {
   AccountSummary,
   BacktestResult,
   Candle,
+  GlobalIntelSnapshot,
   StrategyCompareResult,
   SymbolInfo,
   WalkForwardResult,
@@ -357,5 +359,43 @@ describe("BacktestPanel", () => {
       trailing_stop_atr_mult: 2.5,
       target_volatility_pct: 15,
     });
+  });
+
+  it("renders GlobalIntelCard with regime, macro indicators, warnings, and headlines", () => {
+    const mockIntel: GlobalIntelSnapshot = {
+      fetched_at: "2026-12-10T00:00:00Z",
+      macro_indicators: [
+        { symbol: "^IXIC", name: "NASDAQ", price: 24063.38, change_1d_pct: -2.53, change_5d_pct: -1.8 },
+        { symbol: "^SOX", name: "SOX 반도체", price: 9228.15, change_1d_pct: -4.14, change_5d_pct: -3.1 },
+      ],
+      headlines: [
+        {
+          title: "Fed Signals Rate Hike as Tariff Fears Hit Chip Stocks",
+          source: "Reuters",
+          published_at: "Thu, 10 Dec 2026 00:00:00 GMT",
+          link: "",
+          category: "macro",
+          sentiment_score: -0.75,
+          matched_keywords: ["rate hike", "tariff"],
+        },
+      ],
+      macro_score: -0.65,
+      news_score: -0.75,
+      sector_scores: { semiconductor: -0.75 },
+      combined_score: -0.7,
+      regime: "RISK_OFF",
+      buy_size_multiplier: 0.0,
+      tighten_stops: true,
+      risk_off_reasons: ["NASDAQ 1일 -2.53% 급락", "SOX 반도체 1일 -4.14% 약세"],
+      degraded: false,
+    };
+
+    render(<GlobalIntelCard intel={mockIntel} />);
+    expect(screen.getByText(/RISK_OFF \(매수 중단\)/i)).toBeInTheDocument();
+    expect(screen.getByText("신규 매수 차단")).toBeInTheDocument();
+    expect(screen.getByText("ATR 손절 강화")).toBeInTheDocument();
+    expect(screen.getByText("NASDAQ")).toBeInTheDocument();
+    expect(screen.getByText("SOX 반도체")).toBeInTheDocument();
+    expect(screen.getByText(/Fed Signals Rate Hike/i)).toBeInTheDocument();
   });
 });

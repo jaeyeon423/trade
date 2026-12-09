@@ -21,6 +21,7 @@ from app.broker.kiwoom_rest import KiwoomRestClient
 from app.broker.paper_broker import PaperBroker
 from app.config import Settings
 from app.engine.auto_trader import AutoTrader
+from app.market_intel.service import GlobalMarketIntelService
 from app.risk.manager import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ MAX_WS_CLIENTS = 32
 class AppContainer:
     """Holds shared stateful trading services for a FastAPI app instance."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, enable_live_intel: bool = True) -> None:
         self.settings = settings
         self.order_lock = asyncio.Lock()
         self.broker: BrokerClient = self._create_broker(settings)
@@ -39,7 +40,13 @@ class AppContainer:
             max_daily_loss_pct=settings.max_daily_loss_pct,
             max_position_weight_pct=settings.max_position_weight_pct,
         )
-        self.auto_trader = AutoTrader(self.broker, self.risk, order_lock=self.order_lock)
+        self.intel_service = GlobalMarketIntelService(enabled=enable_live_intel)
+        self.auto_trader = AutoTrader(
+            self.broker,
+            self.risk,
+            order_lock=self.order_lock,
+            intel_service=self.intel_service,
+        )
         self.backtester = BacktestEngine()
         self.ws_clients: set[WebSocket] = set()
 
@@ -116,9 +123,13 @@ def create_app(
     settings: Settings | None = None,
     *,
     enable_background_ticks: bool = True,
+    enable_live_intel: bool | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
-    container = AppContainer(resolved_settings)
+    resolved_live_intel = (
+        enable_background_ticks if enable_live_intel is None else enable_live_intel
+    )
+    container = AppContainer(resolved_settings, enable_live_intel=resolved_live_intel)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

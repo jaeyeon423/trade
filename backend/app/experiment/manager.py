@@ -28,6 +28,8 @@ from app.experiment.models import (
     TradeActionLog,
     TuningRecord,
 )
+from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow
+from app.market_intel.service import GlobalMarketIntelService, evaluate_symbol_intel
 from app.models.schemas import (
     AccountSummary,
     BacktestRequest,
@@ -108,10 +110,12 @@ class MockExperimentManager:
         *,
         base_dir: Path | None = None,
         broker: BrokerClient | None = None,
+        intel_service: GlobalMarketIntelService | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.base_dir = base_dir or DEFAULT_EXPERIMENT_DIR
         self._injected_broker = broker
+        self.intel_service = intel_service or GlobalMarketIntelService()
 
     @property
     def config_path(self) -> Path:
@@ -246,6 +250,11 @@ class MockExperimentManager:
         session_logs: list[TradeActionLog] = []
 
         try:
+            intel = (
+                await self.intel_service.get_snapshot()
+                if config.use_global_intel
+                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
+            )
             account = await broker.get_account_summary()
             if state.initial_equity <= 0 and account.total_equity > 0:
                 state.initial_equity = account.total_equity
@@ -276,12 +285,35 @@ class MockExperimentManager:
                 )
 
                 held = next((p for p in account.positions if p.symbol == symbol), None)
+                flow: InvestorFlow | None = None
+                if (
+                    config.use_global_intel
+                    and config.use_investor_flow
+                    and isinstance(broker, KiwoomRestClient)
+                ):
+                    flow = await broker.get_investor_flow(symbol)
 
-                # 1) Protective ATR Stop-Loss / Trailing Stop check
+                decision = (
+                    evaluate_symbol_intel(
+                        intel,
+                        symbol,
+                        flow=flow,
+                        held_return_pct=held.return_pct if held else None,
+                    )
+                    if config.use_global_intel
+                    else None
+                )
+                stop_mult = decision.stop_multiplier if decision else 1.0
+                eff_sl_mult = config.stop_loss_atr_mult * stop_mult
+                eff_ts_mult = config.trailing_stop_atr_mult * stop_mult
+
+                # 1) Protective ATR Stop-Loss / Trailing Stop & Risk-Off defensive exit
                 if held is None or held.quantity <= 0:
                     if not dry_run:
                         state.position_peaks.pop(symbol, None)
-                elif config.stop_loss_atr_mult > 0 or config.trailing_stop_atr_mult > 0:
+                elif eff_sl_mult > 0 or eff_ts_mult > 0 or (
+                    decision is not None and decision.force_defensive_exit
+                ):
                     atr_s = compute_atr(df, 14)
                     atr_val = (
                         float(atr_s.iloc[-1])
@@ -296,17 +328,19 @@ class MockExperimentManager:
                     if not dry_run:
                         state.position_peaks[symbol] = peak
                     hard_stop = (
-                        held.avg_price - config.stop_loss_atr_mult * atr_val
-                        if config.stop_loss_atr_mult > 0
+                        held.avg_price - eff_sl_mult * atr_val
+                        if eff_sl_mult > 0
                         else -1.0
                     )
                     trail_stop = (
-                        peak - config.trailing_stop_atr_mult * atr_val
-                        if config.trailing_stop_atr_mult > 0
+                        peak - eff_ts_mult * atr_val
+                        if eff_ts_mult > 0
                         else -1.0
                     )
                     active_stop = max(hard_stop, trail_stop)
-                    if active_stop > 0 and ref_price <= active_stop:
+                    trigger_atr = active_stop > 0 and ref_price <= active_stop
+                    trigger_intel = bool(decision and decision.force_defensive_exit)
+                    if trigger_atr or trigger_intel:
                         sell_key = f"{today}:{symbol}:SELL"
                         if sell_key in state.executed_order_keys:
                             session_logs.append(
@@ -318,15 +352,21 @@ class MockExperimentManager:
                                 )
                             )
                             continue
-                        stop_reason = (
-                            "TRAILING_STOP"
-                            if (
-                                config.trailing_stop_atr_mult > 0
-                                and trail_stop >= hard_stop
+                        if trigger_atr:
+                            stop_reason = (
+                                "TRAILING_STOP"
+                                if (eff_ts_mult > 0 and trail_stop >= hard_stop)
+                                else "STOP_LOSS"
                             )
-                            else "STOP_LOSS"
-                        )
+                        else:
+                            stop_reason = "INTEL_RISK_EXIT"
                         if dry_run:
+                            assert decision is not None or trigger_atr
+                            detail_msg = (
+                                f"Stop triggered @ {active_stop:,.0f}"
+                                if trigger_atr
+                                else decision.reason
+                            )
                             session_logs.append(
                                 self._log_action(
                                     today,
@@ -334,7 +374,7 @@ class MockExperimentManager:
                                     f"DRY_RUN_{stop_reason}",
                                     quantity=held.quantity,
                                     price=ref_price,
-                                    detail=f"Stop triggered @ {active_stop:,.0f}",
+                                    detail=detail_msg,
                                 )
                             )
                             continue
@@ -414,6 +454,18 @@ class MockExperimentManager:
                             )
                             continue
 
+                    if decision is not None and not decision.allow_buy:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "INTEL_BLOCKED",
+                                price=ref_price,
+                                detail=decision.reason,
+                            )
+                        )
+                        continue
+
                     vol_s = df["close"].astype(float).pct_change().rolling(
                         20, min_periods=10
                     ).std(ddof=1) * math.sqrt(252.0)
@@ -433,9 +485,13 @@ class MockExperimentManager:
                         )
                     else:
                         alloc = 1.0
+                    intel_mult = decision.size_multiplier if decision else 1.0
                     target_notional = min(
                         self.settings.max_single_order_krw,
-                        account.total_equity * (config.per_symbol_max_weight_pct / 100.0) * alloc,
+                        account.total_equity
+                        * (config.per_symbol_max_weight_pct / 100.0)
+                        * alloc
+                        * intel_mult,
                         account.cash * 0.95,
                     )
                     qty = int(target_notional // ref_price) if ref_price > 0 else 0
@@ -544,6 +600,15 @@ class MockExperimentManager:
                 "strategy": config.strategy.value,
                 "account_equity": account.total_equity,
                 "cash": account.cash,
+                "global_intel": {
+                    "regime": intel.regime,
+                    "combined_score": intel.combined_score,
+                    "buy_size_multiplier": intel.buy_size_multiplier,
+                    "tighten_stops": intel.tighten_stops,
+                    "risk_off_reasons": intel.risk_off_reasons,
+                    "macro_indicators": [m.model_dump() for m in intel.macro_indicators],
+                    "top_headlines": [h.model_dump() for h in intel.headlines[:3]],
+                },
                 "actions": [log.model_dump() for log in session_logs],
             }
         finally:
@@ -708,6 +773,7 @@ class MockExperimentManager:
         cur_params: dict[str, float | int | bool],
         top_wf: dict[str, Any],
         top_params: dict[str, float | int | bool],
+        intel_regime: str = "NEUTRAL",
     ) -> TuningRecord:
         prev_strategy = config.strategy
         changes: dict[str, dict[str, Any]] = {}
@@ -772,6 +838,7 @@ class MockExperimentManager:
 
         if (
             cooldown_ok
+            and intel_regime != "RISK_OFF"
             and top_strategy != config.strategy
             and top_risk != "HIGH"
             and top_oos_sharpe >= cur_oos_sharpe + 0.25
@@ -821,6 +888,8 @@ class MockExperimentManager:
         )
         if not cooldown_ok:
             reason += f" 전략 교체 쿨다운({config.min_days_between_strategy_switch}일) 대기 중."
+        elif intel_regime == "RISK_OFF" and top_strategy != config.strategy:
+            reason += " 글로벌 매크로 RISK_OFF 국면으로 공격적 전략 교체를 보류했습니다."
         elif top_strategy != config.strategy and top_risk == "HIGH":
             reason += " 과최적화 위험(HIGH) 전략으로의 교체를 차단했습니다."
         return TuningRecord(
@@ -886,6 +955,11 @@ class MockExperimentManager:
         engine = BacktestEngine()
 
         try:
+            intel = (
+                await self.intel_service.get_snapshot()
+                if config.use_global_intel
+                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
+            )
             account = await broker.get_account_summary()
             if state.initial_equity <= 0 and account.total_equity > 0:
                 state.initial_equity = account.total_equity
@@ -893,6 +967,7 @@ class MockExperimentManager:
                 state.peak_equity = account.total_equity
 
             frames: dict[str, pd.DataFrame] = {}
+            flows: dict[str, InvestorFlow] = {}
             bm_returns: list[float] = []
             for sym in config.symbols:
                 try:
@@ -907,6 +982,14 @@ class MockExperimentManager:
                 base_p = state.benchmark_base_prices.setdefault(sym, latest_close)
                 if base_p > 0:
                     bm_returns.append((latest_close / base_p - 1.0) * 100.0)
+                if (
+                    config.use_global_intel
+                    and config.use_investor_flow
+                    and isinstance(broker, KiwoomRestClient)
+                ):
+                    flow = await broker.get_investor_flow(sym)
+                    if flow is not None:
+                        flows[sym] = flow
 
             prior_snapshots = [s for s in state.daily_snapshots if s.date < today]
             prev_equity = (
@@ -989,13 +1072,15 @@ class MockExperimentManager:
                 cur_params=cur_params,
                 top_wf=top_wf,
                 top_params=top_params,
+                intel_regime=intel.regime,
             )
 
             trades_today = sum(
                 1
                 for log in state.trade_logs
                 if log.date == today
-                and log.action in {"ORDER_BUY", "ORDER_SELL", "STOP_LOSS", "TRAILING_STOP"}
+                and log.action
+                in {"ORDER_BUY", "ORDER_SELL", "STOP_LOSS", "TRAILING_STOP", "INTEL_RISK_EXIT"}
             )
             snapshot = DailySnapshot(
                 date=today,
@@ -1034,6 +1119,8 @@ class MockExperimentManager:
                 cur_wf=cur_wf,
                 top_wf=top_wf,
                 tuning=tuning,
+                intel=intel,
+                flows=flows,
             )
             _atomic_write_text(report_path, report_md)
             self._upsert_changelog(snapshot, tuning)
@@ -1045,6 +1132,8 @@ class MockExperimentManager:
                 "snapshot": snapshot.model_dump(),
                 "tuning": tuning.model_dump(),
                 "ranked_strategies": ranked_strategies,
+                "global_intel": intel.model_dump(),
+                "investor_flows": {k: v.model_dump() for k, v in flows.items()},
                 "report_path": str(report_path),
             }
         finally:
@@ -1081,6 +1170,8 @@ class MockExperimentManager:
         cur_wf: dict[str, Any],
         top_wf: dict[str, Any],
         tuning: TuningRecord,
+        intel: GlobalIntelSnapshot | None = None,
+        flows: dict[str, InvestorFlow] | None = None,
     ) -> str:
         lines: list[str] = [
             (
@@ -1103,8 +1194,43 @@ class MockExperimentManager:
                 f"**보유 종목 수**: {snapshot.open_positions_count}개"
             ),
             "",
-            "## 1. 보유 포지션 현황",
         ]
+        if intel is not None:
+            lines.extend(
+                [
+                    "## 0. 글로벌 매크로 · 해외 뉴스 · 외국인/기관 수급",
+                    (
+                        f"- **매크로 국면**: `{intel.regime}` | "
+                        f"종합 점수 `{intel.combined_score:+.2f}` "
+                        f"(매크로 `{intel.macro_score:+.2f}` · 뉴스 `{intel.news_score:+.2f}`) | "
+                        f"매수 비중 배수 `{intel.buy_size_multiplier:.2f}x` | "
+                        f"손절 강화 `{intel.tighten_stops}`"
+                    ),
+                ]
+            )
+            if intel.risk_off_reasons:
+                lines.append(f"- **경계/차단 사유**: {', '.join(intel.risk_off_reasons)}")
+            if intel.macro_indicators:
+                macro_str = " | ".join(
+                    f"{m.name} {m.price:,.2f} ({m.change_1d_pct:+.2f}%)"
+                    for m in intel.macro_indicators
+                )
+                lines.append(f"- **글로벌 지표**: {macro_str}")
+            if intel.headlines:
+                lines.append("- **주요 해외 뉴스 헤드라인**:")
+                for h in intel.headlines[:5]:
+                    lines.append(
+                        f"  - [{h.sentiment_score:+.2f}] {h.title} ({h.source})"
+                    )
+            if flows:
+                lines.append("- **키움 외국인·기관 3일 누적 수급 (`ka10059`)**:")
+                for sym, fl in flows.items():
+                    lines.append(
+                        f"  - {KOSPI8_NAME_MAP.get(sym, sym)}({sym}): {fl.summary}"
+                    )
+            lines.append("")
+
+        lines.append("## 1. 보유 포지션 현황")
         if account.positions:
             lines.extend(
                 [
@@ -1187,6 +1313,27 @@ class MockExperimentManager:
             ]
         )
         return "\n".join(lines) + "\n"
+
+    async def get_market_intel_snapshot(self) -> dict[str, Any]:
+        """Fetch global macro, foreign headlines, and optional 8-stock Kiwoom flows."""
+        intel = await self.intel_service.get_snapshot(force_refresh=True)
+        config = self.load_or_init_config()
+        flows: dict[str, Any] = {}
+        broker, should_close = self._create_broker()
+        try:
+            if isinstance(broker, KiwoomRestClient):
+                for sym in config.symbols:
+                    flow = await broker.get_investor_flow(sym)
+                    if flow is not None:
+                        flows[sym] = flow.model_dump()
+        finally:
+            if should_close and isinstance(broker, KiwoomRestClient):
+                await broker.aclose()
+
+        return {
+            "intel": intel.model_dump(),
+            "investor_flows": flows,
+        }
 
     def get_status(self) -> dict[str, Any]:
         """Return read-only experiment status without mutating disk."""

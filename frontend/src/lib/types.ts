@@ -106,6 +106,7 @@ export interface BotStatus {
   order_qty: number;
   interval_seconds: number;
   use_regime_filter?: boolean;
+  use_global_intel?: boolean;
   stop_loss_atr_mult?: number;
   trailing_stop_atr_mult?: number;
   target_volatility_pct?: number;
@@ -128,9 +129,43 @@ export interface BotStartPayload {
   momentum_window?: number;
   trend_ma_window?: number;
   use_regime_filter?: boolean;
+  use_global_intel?: boolean;
   stop_loss_atr_mult?: number;
   trailing_stop_atr_mult?: number;
   target_volatility_pct?: number;
+}
+
+export interface MacroIndicator {
+  symbol: string;
+  name: string;
+  price: number;
+  change_1d_pct: number;
+  change_5d_pct: number;
+}
+
+export interface NewsHeadline {
+  title: string;
+  source: string;
+  published_at: string;
+  link: string;
+  category: "macro" | "semiconductor" | "korea_auto_bio";
+  sentiment_score: number;
+  matched_keywords: string[];
+}
+
+export interface GlobalIntelSnapshot {
+  fetched_at: string;
+  macro_indicators: MacroIndicator[];
+  headlines: NewsHeadline[];
+  macro_score: number;
+  news_score: number;
+  sector_scores: Record<string, number>;
+  combined_score: number;
+  regime: "RISK_OFF" | "CAUTION" | "NEUTRAL" | "RISK_ON";
+  buy_size_multiplier: number;
+  tighten_stops: boolean;
+  risk_off_reasons: string[];
+  degraded: boolean;
 }
 
 export interface BacktestRequestPayload {

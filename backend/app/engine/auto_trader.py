@@ -13,6 +13,9 @@ import pandas as pd
 
 from app.backtest.engine import create_strategy
 from app.broker.base import BrokerClient, BrokerError
+from app.broker.kiwoom_rest import KiwoomRestClient
+from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow
+from app.market_intel.service import GlobalMarketIntelService, evaluate_symbol_intel
 from app.models.schemas import (
     AccountSummary,
     BotEvaluationEvent,
@@ -39,10 +42,12 @@ class AutoTrader:
         broker: BrokerClient,
         risk: RiskManager,
         order_lock: asyncio.Lock | None = None,
+        intel_service: GlobalMarketIntelService | None = None,
     ) -> None:
         self._broker = broker
         self._risk = risk
         self._order_lock = order_lock or asyncio.Lock()
+        self._intel_service = intel_service or GlobalMarketIntelService(enabled=False)
         self._lifecycle_lock = asyncio.Lock()
         self._eval_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -68,6 +73,7 @@ class AutoTrader:
             order_qty=self._config.order_qty,
             interval_seconds=self._config.interval_seconds,
             use_regime_filter=self._config.use_regime_filter,
+            use_global_intel=self._config.use_global_intel,
             stop_loss_atr_mult=self._config.stop_loss_atr_mult,
             trailing_stop_atr_mult=self._config.trailing_stop_atr_mult,
             target_volatility_pct=self._config.target_volatility_pct,
@@ -223,6 +229,12 @@ class AutoTrader:
                 self._last_evaluated_at = utc_now_iso()
                 return self.status()
 
+            intel = (
+                await self._intel_service.get_snapshot()
+                if config.use_global_intel
+                else GlobalIntelSnapshot(fetched_at=utc_now_iso())
+            )
+
             for symbol in config.symbols:
                 if self._risk.status().kill_switch_active:
                     break
@@ -242,79 +254,100 @@ class AutoTrader:
 
                     df = pd.DataFrame([c.model_dump() for c in candles])
                     ref_price = float(candles[-1].close)
+                    held_pre = next(
+                        (p for p in account.positions if p.symbol == symbol), None
+                    )
+                    flow: InvestorFlow | None = None
+                    if config.use_global_intel and isinstance(self._broker, KiwoomRestClient):
+                        flow = await self._broker.get_investor_flow(symbol)
+                    decision = (
+                        evaluate_symbol_intel(
+                            intel,
+                            symbol,
+                            flow=flow,
+                            held_return_pct=held_pre.return_pct if held_pre else None,
+                        )
+                        if config.use_global_intel
+                        else None
+                    )
+                    stop_mult = decision.stop_multiplier if decision else 1.0
+                    eff_sl_mult = config.stop_loss_atr_mult * stop_mult
+                    eff_ts_mult = config.trailing_stop_atr_mult * stop_mult
 
                     # 1) Check protective ATR Stop-Loss / Trailing Stop before new signals
-                    if config.stop_loss_atr_mult > 0 or config.trailing_stop_atr_mult > 0:
-                        held_pre = next(
-                            (p for p in account.positions if p.symbol == symbol), None
+                    if held_pre is None or held_pre.quantity <= 0:
+                        self._position_peaks.pop(symbol, None)
+                    elif eff_sl_mult > 0 or eff_ts_mult > 0 or (
+                        decision is not None and decision.force_defensive_exit
+                    ):
+                        atr_s = compute_atr(df, 14)
+                        atr_val = (
+                            float(atr_s.iloc[-1])
+                            if pd.notna(atr_s.iloc[-1]) and float(atr_s.iloc[-1]) > 0
+                            else ref_price * 0.02
                         )
-                        if held_pre is None or held_pre.quantity <= 0:
-                            self._position_peaks.pop(symbol, None)
-                        else:
-                            atr_s = compute_atr(df, 14)
-                            atr_val = (
-                                float(atr_s.iloc[-1])
-                                if pd.notna(atr_s.iloc[-1]) and float(atr_s.iloc[-1]) > 0
-                                else ref_price * 0.02
-                            )
-                            peak = max(
-                                self._position_peaks.get(symbol, held_pre.avg_price),
-                                held_pre.avg_price,
-                                ref_price,
-                            )
-                            self._position_peaks[symbol] = peak
-                            hard_stop = (
-                                held_pre.avg_price - config.stop_loss_atr_mult * atr_val
-                                if config.stop_loss_atr_mult > 0
-                                else -1.0
-                            )
-                            trail_stop = (
-                                peak - config.trailing_stop_atr_mult * atr_val
-                                if config.trailing_stop_atr_mult > 0
-                                else -1.0
-                            )
-                            active_stop = max(hard_stop, trail_stop)
-                            if active_stop > 0 and ref_price <= active_stop:
+                        peak = max(
+                            self._position_peaks.get(symbol, held_pre.avg_price),
+                            held_pre.avg_price,
+                            ref_price,
+                        )
+                        self._position_peaks[symbol] = peak
+                        hard_stop = (
+                            held_pre.avg_price - eff_sl_mult * atr_val
+                            if eff_sl_mult > 0
+                            else -1.0
+                        )
+                        trail_stop = (
+                            peak - eff_ts_mult * atr_val
+                            if eff_ts_mult > 0
+                            else -1.0
+                        )
+                        active_stop = max(hard_stop, trail_stop)
+                        trigger_atr = active_stop > 0 and ref_price <= active_stop
+                        trigger_intel = bool(decision and decision.force_defensive_exit)
+                        if trigger_atr or trigger_intel:
+                            if trigger_atr:
                                 stop_action = (
                                     "TRAILING_STOP"
-                                    if (
-                                        config.trailing_stop_atr_mult > 0
-                                        and trail_stop >= hard_stop
-                                    )
+                                    if (eff_ts_mult > 0 and trail_stop >= hard_stop)
                                     else "STOP_LOSS"
                                 )
-                                async with self._order_lock:
-                                    account = await self._broker.get_account_summary()
-                                    open_orders = await self._broker.list_orders()
-                                    held_now = next(
-                                        (p for p in account.positions if p.symbol == symbol),
-                                        None,
+                                extra = f"(stop {active_stop:,.0f})"
+                            else:
+                                stop_action = "INTEL_RISK_EXIT"
+                                assert decision is not None
+                                extra = f"({decision.reason})"
+                            async with self._order_lock:
+                                account = await self._broker.get_account_summary()
+                                open_orders = await self._broker.list_orders()
+                                held_now = next(
+                                    (p for p in account.positions if p.symbol == symbol),
+                                    None,
+                                )
+                                if held_now is not None and held_now.quantity > 0:
+                                    record = await self._submit_risk_checked_order(
+                                        symbol=symbol,
+                                        side=OrderSide.SELL,
+                                        quantity=held_now.quantity,
+                                        ref_price=ref_price,
+                                        account=account,
+                                        open_orders=open_orders,
                                     )
-                                    if held_now is not None and held_now.quantity > 0:
-                                        record = await self._submit_risk_checked_order(
+                                    account = await self._broker.get_account_summary()
+                                    self._position_peaks.pop(symbol, None)
+                                    self._record_event(
+                                        BotEvaluationEvent(
                                             symbol=symbol,
-                                            side=OrderSide.SELL,
-                                            quantity=held_now.quantity,
-                                            ref_price=ref_price,
-                                            account=account,
-                                            open_orders=open_orders,
+                                            strategy=strategy.name,
+                                            signal=-1,
+                                            action=stop_action,
+                                            detail=(
+                                                f"{record.order_id} qty={record.quantity} "
+                                                f"@ {record.filled_price:,.0f} {extra}"
+                                            ),
                                         )
-                                        account = await self._broker.get_account_summary()
-                                        self._position_peaks.pop(symbol, None)
-                                        self._record_event(
-                                            BotEvaluationEvent(
-                                                symbol=symbol,
-                                                strategy=strategy.name,
-                                                signal=-1,
-                                                action=stop_action,
-                                                detail=(
-                                                    f"{record.order_id} qty={record.quantity} "
-                                                    f"@ {record.filled_price:,.0f} "
-                                                    f"(stop {active_stop:,.0f})"
-                                                ),
-                                            )
-                                        )
-                                continue
+                                    )
+                            continue
 
                     # 2) Evaluate strategy signal
                     signals = strategy.generate_signals(df)
@@ -332,7 +365,7 @@ class AutoTrader:
                         )
                         continue
 
-                    # 3) Downtrend Regime Filter blocks BUY entries below long-term SMA
+                    # 3) Downtrend Regime Filter & Global Intel Buy Block
                     if latest_signal == 1 and config.use_regime_filter:
                         regime_sma = compute_sma(df["close"], config.trend_ma_window)
                         latest_sma = regime_sma.iloc[-1]
@@ -350,6 +383,18 @@ class AutoTrader:
                                 )
                             )
                             continue
+
+                    if latest_signal == 1 and decision is not None and not decision.allow_buy:
+                        self._record_event(
+                            BotEvaluationEvent(
+                                symbol=symbol,
+                                strategy=strategy.name,
+                                signal=0,
+                                action="INTEL_BLOCKED",
+                                detail=decision.reason,
+                            )
+                        )
+                        continue
 
                     side = OrderSide.BUY if latest_signal == 1 else OrderSide.SELL
                     async with self._order_lock:
@@ -369,7 +414,15 @@ class AutoTrader:
                             continue
 
                         if side == OrderSide.BUY:
-                            qty = self._compute_vol_scaled_qty(df, config)
+                            base_qty = self._compute_vol_scaled_qty(df, config)
+                            size_mult = decision.size_multiplier if decision else 1.0
+                            qty = max(
+                                1,
+                                min(
+                                    max(config.order_qty, int(round(config.order_qty * 1.2))),
+                                    int(round(base_qty * size_mult)),
+                                ),
+                            )
                         else:
                             assert held is not None
                             qty = min(held.quantity, config.order_qty)

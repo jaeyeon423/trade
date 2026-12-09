@@ -14,6 +14,7 @@ from app.broker.base import BrokerError, OrderNotFoundError
 from app.broker.kiwoom_rest import KiwoomRestClient
 from app.config import LiveTradingDisabledError
 from app.experiment.manager import MockExperimentManager
+from app.market_intel.models import GlobalIntelSnapshot
 from app.models.schemas import (
     AccountSummary,
     BacktestRequest,
@@ -343,6 +344,18 @@ async def experiment_status(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     return MockExperimentManager(settings=container.settings).get_status()
+
+
+@router.get(
+    "/market-intel",
+    response_model=GlobalIntelSnapshot,
+    dependencies=[Depends(require_api_auth)],
+)
+async def market_intel(
+    force_refresh: bool = Query(default=False),
+    container: AppContainer = Depends(get_container),
+) -> GlobalIntelSnapshot:
+    return await container.intel_service.get_snapshot(force_refresh=force_refresh)
 
 
 async def _load_backtest_df(container: AppContainer, symbol: str, days: int) -> pd.DataFrame:

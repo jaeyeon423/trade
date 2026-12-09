@@ -1,0 +1,307 @@
+import json
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+from fastapi.testclient import TestClient
+
+from app.broker.kiwoom_rest import KiwoomRestClient
+from app.broker.paper_broker import PaperBroker
+from app.config import Settings
+from app.experiment.manager import MockExperimentManager
+from app.main import create_app
+from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow, MacroIndicator
+from app.market_intel.service import (
+    GlobalMarketIntelService,
+    evaluate_symbol_intel,
+    score_headline,
+)
+from app.models.schemas import Candle, OrderRequest, OrderSide, OrderType
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _yahoo_payload(closes: list[float]) -> bytes:
+    return json.dumps(
+        {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {"regularMarketPrice": closes[-1]},
+                        "indicators": {"quote": [{"close": closes}]},
+                    }
+                ]
+            }
+        }
+    ).encode("utf-8")
+
+
+def _rss_payload(titles: list[str]) -> bytes:
+    items = "".join(
+        f"<item><title>{t}</title><source>Reuters</source>"
+        "<pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>"
+        for t in titles
+    )
+    return f"<rss><channel>{items}</channel></rss>".encode()
+
+
+def test_headline_sentiment_scoring_handles_catalysts_and_contrast() -> None:
+    bear_score, bear_kw = score_headline(
+        "Tech Stocks Plunge After Fed Signals Rate Hike and New US Tariffs"
+    )
+    assert bear_score <= -0.6
+    assert "rate hike" in bear_kw
+
+    bull_score, bull_kw = score_headline(
+        "Nvidia Surges to Record High on Strong Demand and AI Boom"
+    )
+    assert bull_score >= 0.7
+    assert "ai boom" in bull_kw
+
+    # Contrast headline should not be classified as severe panic
+    mixed_score, _ = score_headline(
+        "Wall Street Rises and Recovers Losses Despite Fed Rate Hike"
+    )
+    assert mixed_score > 0.0
+
+
+async def test_global_intel_service_regimes_and_graceful_fallback() -> None:
+    # 1) RISK_OFF scenario (NASDAQ crash + high VIX + bearish tariffs RSS)
+    def risk_off_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "finance.yahoo.com" in url:
+            if "%5EVIX" in url:
+                return httpx.Response(200, content=_yahoo_payload([22.0, 29.5]))
+            if "KRW" in url:
+                return httpx.Response(200, content=_yahoo_payload([1320.0, 1340.0]))
+            return httpx.Response(200, content=_yahoo_payload([1000.0, 972.0]))
+        return httpx.Response(
+            200,
+            content=_rss_payload(
+                ["Semiconductor Stocks Tumble Amid Export Ban and Tariff Fears"]
+            ),
+        )
+
+    client_off = httpx.AsyncClient(transport=httpx.MockTransport(risk_off_handler))
+    svc_off = GlobalMarketIntelService(http_client=client_off, enabled=True)
+    snap_off = await svc_off.get_snapshot()
+    await client_off.aclose()
+    assert snap_off.regime == "RISK_OFF"
+    assert snap_off.buy_size_multiplier == 0.0
+    assert snap_off.tighten_stops is True
+    assert snap_off.degraded is False
+
+    # 2) RISK_ON scenario (rally + low VIX + bullish headlines)
+    def risk_on_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "finance.yahoo.com" in url:
+            if "%5EVIX" in url:
+                return httpx.Response(200, content=_yahoo_payload([15.5, 14.2]))
+            if "KRW" in url:
+                return httpx.Response(200, content=_yahoo_payload([1330.0, 1315.0]))
+            return httpx.Response(200, content=_yahoo_payload([1000.0, 1020.0]))
+        return httpx.Response(
+            200,
+            content=_rss_payload(["Nvidia Rally Lifts Chipmakers on AI Boom Optimism"]),
+        )
+
+    client_on = httpx.AsyncClient(transport=httpx.MockTransport(risk_on_handler))
+    svc_on = GlobalMarketIntelService(http_client=client_on, enabled=True)
+    snap_on = await svc_on.get_snapshot()
+    await client_on.aclose()
+    assert snap_on.regime == "RISK_ON"
+    assert snap_on.buy_size_multiplier == 1.15
+    assert snap_on.tighten_stops is False
+
+    # 3) Network outage falls back gracefully without raising
+    def err_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    client_err = httpx.AsyncClient(transport=httpx.MockTransport(err_handler))
+    svc_err = GlobalMarketIntelService(http_client=client_err, enabled=True)
+    snap_err = await svc_err.get_snapshot()
+    await client_err.aclose()
+    assert snap_err.degraded is True
+    assert snap_err.regime == "NEUTRAL"
+
+
+def test_symbol_intel_blocks_semiconductor_selloff_and_foreign_inst_outflow() -> None:
+    caution_intel = GlobalIntelSnapshot(
+        fetched_at="2026-12-10T00:00:00Z",
+        macro_indicators=[
+            MacroIndicator(
+                symbol="^SOX",
+                name="SOX 반도체",
+                price=9000.0,
+                change_1d_pct=-3.1,
+                change_5d_pct=-4.0,
+            )
+        ],
+        sector_scores={"semiconductor": -0.5, "auto": 0.1},
+        combined_score=-0.2,
+        regime="CAUTION",
+        buy_size_multiplier=0.5,
+        tighten_stops=True,
+    )
+    semi_decision = evaluate_symbol_intel(caution_intel, "005930")
+    assert semi_decision.allow_buy is False
+    assert semi_decision.stop_multiplier == 0.85
+
+    auto_sell_flow = InvestorFlow(
+        symbol="005380",
+        date="2026-12-10",
+        foreign_net_1d=-50_000,
+        institution_net_1d=-30_000,
+        foreign_net_3d=-120_000,
+        institution_net_3d=-90_000,
+        flow_score=-0.8,
+        summary="동반 순매도",
+    )
+    auto_decision = evaluate_symbol_intel(caution_intel, "005380", flow=auto_sell_flow)
+    assert auto_decision.allow_buy is False
+    assert "동반 순매도" in auto_decision.reason
+
+    risk_off_intel = caution_intel.model_copy(
+        update={
+            "regime": "RISK_OFF",
+            "combined_score": -0.65,
+            "buy_size_multiplier": 0.0,
+            "tighten_stops": True,
+        }
+    )
+    exit_decision = evaluate_symbol_intel(
+        risk_off_intel, "005930", held_return_pct=-2.4
+    )
+    assert exit_decision.force_defensive_exit is True
+    assert exit_decision.stop_multiplier == 0.75
+
+
+async def test_kiwoom_get_investor_flow_parses_ka10059() -> None:
+    def kiwoom_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/oauth2/token":
+            return httpx.Response(
+                200,
+                json={"return_code": 0, "token": "mock-tok", "expires_dt": "20991231235959"},
+            )
+        assert path == "/api/dostk/stkinfo"
+        assert request.headers.get("api-id") == "ka10059"
+        return httpx.Response(
+            200,
+            json={
+                "return_code": 0,
+                "stk_invsr_orgn": [
+                    {"dt": "20261209", "frgnr_invsr": "+120000", "orgn": "+45000"},
+                    {"dt": "20261208", "frgnr_invsr": "+80000", "orgn": "+15000"},
+                    {"dt": "20261207", "frgnr_invsr": "-10000", "orgn": "+5000"},
+                ],
+            },
+        )
+
+    settings = Settings(
+        broker_mode="kiwoom",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        kiwoom_app_key="k",
+        kiwoom_secret_key="s",
+    )
+    async_client = httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(kiwoom_handler),
+    )
+    client = KiwoomRestClient(settings=settings, http_client=async_client)
+    try:
+        flow = await client.get_investor_flow("005930")
+        assert flow is not None
+        assert flow.foreign_net_1d == 120000.0
+        assert flow.foreign_net_3d == 190000.0
+        assert flow.institution_net_3d == 65000.0
+        assert flow.flow_score == 0.8
+    finally:
+        await client.aclose()
+
+
+async def test_experiment_trade_blocks_buys_and_exits_losing_positions_on_risk_off(
+    tmp_path: Path,
+) -> None:
+    def risk_off_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "finance.yahoo.com" in url:
+            if "%5EVIX" in url:
+                return httpx.Response(200, content=_yahoo_payload([20.0, 31.0]))
+            return httpx.Response(200, content=_yahoo_payload([1000.0, 965.0]))
+        return httpx.Response(
+            200,
+            content=_rss_payload(["Stocks Plunge as Tariff and Rate Hike Fears Surge"]),
+        )
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Create an open losing position on 005930 (-4%) that should exit under RISK_OFF
+    await broker.place_order(
+        OrderRequest(symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=10)
+    )
+    drop_px = round(broker._candles["005930"][-1].close * 0.96, 0)
+    broker._candles["005930"][-1] = broker._candles["005930"][-1].model_copy(
+        update={"close": drop_px, "low": drop_px}
+    )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": drop_px})
+
+    # Force breakout buy signal on 000660 that must be blocked by RISK_OFF (INTEL_BLOCKED)
+    h_list = broker._candles["000660"]
+    base_h = h_list[-2].close
+    for i in range(-25, -1):
+        h_list[i] = h_list[i].model_copy(
+            update={"close": base_h * (1.0 + (i + 25) * 0.002), "open": base_h}
+        )
+    spike_h = round(h_list[-2].close * 1.07, 0)
+    h_list[-1] = Candle(
+        date=h_list[-1].date,
+        open=h_list[-2].close,
+        high=spike_h * 1.01,
+        low=h_list[-2].close * 0.99,
+        close=spike_h,
+        volume=2_000_000,
+    )
+    broker._quotes["000660"] = broker._quotes["000660"].model_copy(update={"price": spike_h})
+
+    intel_client = httpx.AsyncClient(transport=httpx.MockTransport(risk_off_handler))
+    intel_svc = GlobalMarketIntelService(http_client=intel_client, enabled=True)
+    settings = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        initial_paper_cash=100_000_000.0,
+        max_single_order_krw=10_000_000.0,
+        max_daily_loss_pct=5.0,
+        max_position_weight_pct=40.0,
+    )
+    mgr = MockExperimentManager(
+        settings, base_dir=tmp_path, broker=broker, intel_service=intel_svc
+    )
+    try:
+        res = await mgr.run_trade_session(
+            now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST)
+        )
+    finally:
+        await intel_client.aclose()
+
+    assert res["global_intel"]["regime"] == "RISK_OFF"
+    samsung_act = next(a for a in res["actions"] if a["symbol"] == "005930")
+    assert samsung_act["action"] in {"INTEL_RISK_EXIT", "STOP_LOSS", "TRAILING_STOP"}
+    hynix_act = next(a for a in res["actions"] if a["symbol"] == "000660")
+    assert hynix_act["action"] == "INTEL_BLOCKED"
+
+
+def test_market_intel_api_endpoint() -> None:
+    app = create_app(
+        settings=Settings(broker_mode="paper", kiwoom_env="mock", live_trading_enabled=False),
+        enable_background_ticks=False,
+        enable_live_intel=False,
+    )
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/market-intel")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["regime"] == "NEUTRAL"
+        assert body["buy_size_multiplier"] == 1.0

@@ -9,6 +9,7 @@ from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError, Settings
 from app.experiment.manager import MockExperimentManager, assert_mock_only
 from app.main import create_app
+from app.market_intel.service import GlobalMarketIntelService
 from app.models.schemas import Candle, OrderRequest, OrderSide, OrderType, StrategyName
 
 KST = ZoneInfo("Asia/Seoul")
@@ -36,7 +37,12 @@ def test_assert_mock_only_blocks_live_environment() -> None:
 
 async def test_trade_session_market_hours_idempotency_and_stop_loss(tmp_path: Path) -> None:
     broker = PaperBroker(initial_cash=100_000_000.0)
-    mgr = MockExperimentManager(_mock_settings(), base_dir=tmp_path, broker=broker)
+    mgr = MockExperimentManager(
+        _mock_settings(),
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+    )
 
     after_hours = datetime(2026, 12, 10, 16, 0, tzinfo=KST)
     outside = await mgr.run_trade_session(now_kst=after_hours)
@@ -106,7 +112,12 @@ async def test_review_and_improve_writes_reports_and_tightens_defense_on_mdd(
     tmp_path: Path,
 ) -> None:
     broker = PaperBroker(initial_cash=100_000_000.0)
-    mgr = MockExperimentManager(_mock_settings(), base_dir=tmp_path, broker=broker)
+    mgr = MockExperimentManager(
+        _mock_settings(),
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+    )
 
     day1 = datetime(2026, 12, 10, 15, 45, tzinfo=KST)
     rev1 = await mgr.run_review_and_improve(now_kst=day1)

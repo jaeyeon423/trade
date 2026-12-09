@@ -153,6 +153,7 @@ class BotStartRequest(BaseModel):
     momentum_window: int = Field(default=60, ge=10, le=250)
     trend_ma_window: int = Field(default=60, ge=5, le=250)
     use_regime_filter: bool = False
+    use_global_intel: bool = True
     stop_loss_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
     trailing_stop_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
     target_volatility_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
@@ -195,6 +196,7 @@ class BotStatus(BaseModel):
     order_qty: int = 5
     interval_seconds: float = 5.0
     use_regime_filter: bool = False
+    use_global_intel: bool = True
     stop_loss_atr_mult: float = 0.0
     trailing_stop_atr_mult: float = 0.0
     target_volatility_pct: float = 0.0

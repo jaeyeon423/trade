@@ -15,6 +15,7 @@ import httpx
 from app.broker.base import BrokerClient, BrokerError
 from app.broker.rate_limiter import AsyncTokenBucketLimiter
 from app.config import LiveTradingDisabledError, Settings
+from app.market_intel.models import InvestorFlow
 from app.models.schemas import (
     AccountSummary,
     Candle,
@@ -118,6 +119,8 @@ class KiwoomRestClient(BrokerClient):
         self._cached_account: AccountSummary | None = None
         self._account_cached_at = 0.0
         self._candle_cache: dict[str, tuple[float, list[Candle]]] = {}
+        self._flow_lock = asyncio.Lock()
+        self._flow_cache: dict[str, tuple[float, InvestorFlow]] = {}
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
         self._orders: deque[OrderRecord] = deque(maxlen=200)
@@ -560,3 +563,77 @@ class KiwoomRestClient(BrokerClient):
                 symbol=symbol, name=symbol, price=0.0, change=0.0, change_pct=0.0, volume=0
             )
         return self._quotes[symbol]
+
+    async def get_investor_flow(
+        self, symbol: str, *, ttl_seconds: float = 300.0
+    ) -> InvestorFlow | None:
+        """Fetch recent 3-day foreign and institutional net flows via Kiwoom ka10059."""
+        async with self._flow_lock:
+            now_mono = time.monotonic()
+            cached = self._flow_cache.get(symbol)
+            if cached is not None and (now_mono - cached[0]) < ttl_seconds:
+                return cached[1]
+
+            dt_str = datetime.now(tz=KST).strftime("%Y%m%d")
+            try:
+                data = await self._post_tr(
+                    "/api/dostk/stkinfo",
+                    "ka10059",
+                    {
+                        "dt": dt_str,
+                        "stk_cd": symbol,
+                        "amt_qty_tp": "1",
+                        "trde_tp": "0",
+                        "unit_tp": "1000",
+                    },
+                )
+            except BrokerError:
+                return None
+
+            rows = data.get("stk_invsr_orgn") or []
+            if not isinstance(rows, list) or not rows:
+                return None
+
+            # Skip today's unpopulated pre-market row (both foreign & institution == 0)
+            active_rows = [
+                r
+                for r in rows
+                if (
+                    _safe_signed_float(r.get("frgnr_invsr")) != 0.0
+                    or _safe_signed_float(r.get("orgn")) != 0.0
+                )
+            ]
+            top_rows = (active_rows or rows)[:3]
+            f_1d = _safe_signed_float(top_rows[0].get("frgnr_invsr"))
+            i_1d = _safe_signed_float(top_rows[0].get("orgn"))
+            f_3d = sum(_safe_signed_float(r.get("frgnr_invsr")) for r in top_rows)
+            i_3d = sum(_safe_signed_float(r.get("orgn")) for r in top_rows)
+
+            if f_3d > 0 and i_3d > 0:
+                flow_score = 0.8
+                tag = "동반 순매수"
+            elif f_3d < 0 and i_3d < 0:
+                flow_score = -0.8
+                tag = "동반 순매도"
+            elif (f_3d + i_3d) > 0:
+                flow_score = 0.35
+                tag = "순매수 우위"
+            elif (f_3d + i_3d) < 0:
+                flow_score = -0.35
+                tag = "순매도 우위"
+            else:
+                flow_score = 0.0
+                tag = "중립"
+
+            flow = InvestorFlow(
+                symbol=symbol,
+                date=_format_krx_date(str(top_rows[0].get("dt") or dt_str)),
+                foreign_net_1d=round(f_1d, 0),
+                institution_net_1d=round(i_1d, 0),
+                foreign_net_3d=round(f_3d, 0),
+                institution_net_3d=round(i_3d, 0),
+                flow_score=flow_score,
+                summary=f"외국인 3일 {f_3d:+,.0f} / 기관 3일 {i_3d:+,.0f} ({tag})",
+            )
+            self._flow_cache[symbol] = (time.monotonic(), flow)
+            return flow
