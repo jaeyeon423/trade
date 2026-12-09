@@ -251,7 +251,8 @@ class PaperBroker(BrokerClient):
     async def get_daily_candles(self, symbol: str, days: int = 90) -> list[Candle]:
         self._ensure_symbol(symbol)
         candles = self._candles[symbol]
-        return [c.model_copy() for c in candles[-days:]] if days > 0 else [c.model_copy() for c in candles]
+        selected = candles[-days:] if days > 0 else candles
+        return [c.model_copy() for c in selected]
 
     async def place_order(self, order: OrderRequest) -> OrderRecord:
         self._ensure_symbol(order.symbol)
@@ -266,7 +267,8 @@ class PaperBroker(BrokerClient):
         if order.side == OrderSide.BUY:
             if notional > self._cash:
                 raise InsufficientFundsError(
-                    f"Insufficient paper cash: need {notional:,.0f} KRW, available {self._cash:,.0f} KRW"
+                    f"Insufficient paper cash: need {notional:,.0f} KRW, "
+                    f"available {self._cash:,.0f} KRW"
                 )
             self._cash -= notional
             pos = self._positions.get(order.symbol)
@@ -288,7 +290,8 @@ class PaperBroker(BrokerClient):
             held_qty = int(pos["quantity"]) if pos else 0
             if order.quantity > held_qty:
                 raise InsufficientSharesError(
-                    f"Insufficient shares for {order.symbol}: need {order.quantity}, held {held_qty}"
+                    f"Insufficient shares for {order.symbol}: "
+                    f"need {order.quantity}, held {held_qty}"
                 )
             assert pos is not None
             self._cash += notional

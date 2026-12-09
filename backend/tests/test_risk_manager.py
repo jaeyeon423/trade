@@ -35,7 +35,9 @@ def test_risk_manager_blocks_when_kill_switch_active() -> None:
     assert risk.status().kill_switch_active is True
     assert risk.can_cancel_orders() is True
 
-    order = OrderRequest(symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=5)
+    order = OrderRequest(
+        symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=5
+    )
     with pytest.raises(RiskViolationError, match="Kill-Switch"):
         risk.validate_order(order, reference_price=70_000.0, account=_make_account())
 
@@ -49,7 +51,9 @@ def test_risk_manager_enforces_max_single_order_and_weight_and_daily_loss() -> N
     account = _make_account(cash=10_000_000.0, total_equity=10_000_000.0)
 
     # Exceeds 1,000,000 KRW max single order (20 * 70,000 = 1,400,000)
-    too_big = OrderRequest(symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=20)
+    too_big = OrderRequest(
+        symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=20
+    )
     with pytest.raises(RiskViolationError, match="max single order"):
         risk.validate_order(too_big, reference_price=70_000.0, account=account)
 
@@ -76,7 +80,7 @@ def test_risk_manager_enforces_max_single_order_and_weight_and_daily_loss() -> N
     with pytest.raises(RiskViolationError, match="weight"):
         risk.validate_order(over_weight, reference_price=80_000.0, account=account_with_pos)
 
-    # Exceeds 3% daily loss (equity dropped from 10M to 9.6M = -4%), blocks new buys but allows sells
+    # Exceeds 3% daily loss (equity 10M -> 9.6M = -4%), blocks new buys but allows sells
     losing_account = _make_account(
         cash=1_600_000.0,
         total_equity=9_600_000.0,

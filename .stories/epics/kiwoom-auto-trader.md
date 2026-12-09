@@ -27,5 +27,5 @@ Build a full-stack Korean stock automated trading server, KRX backtest engine, a
 | --- | --- | --- |
 | kiwoom-auto-trader-1 | Kiwoom REST/WS Adapter, Rate Limiter, and Paper Broker | done |
 | kiwoom-auto-trader-2 | Pre-Trade Risk Guard, Kill-Switch, and Strategy/Backtest Engine | done |
-| kiwoom-auto-trader-3 | FastAPI Server, Auto-Trader Loop, and Live WebSocket Stream | todo |
+| kiwoom-auto-trader-3 | FastAPI Server, Auto-Trader Loop, and Live WebSocket Stream | done |
 | kiwoom-auto-trader-4 | Next.js Web Trading Dashboard & Backtesting UI | todo |

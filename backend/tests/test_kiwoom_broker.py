@@ -137,7 +137,9 @@ async def test_kiwoom_rest_oauth_caching_and_tr_requests() -> None:
         kiwoom_account_no="1234567801",
     )
     transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(base_url=settings.kiwoom_base_url, transport=transport) as http_client:
+    async with httpx.AsyncClient(
+        base_url=settings.kiwoom_base_url, transport=transport
+    ) as http_client:
         client = KiwoomRestClient(
             settings=settings,
             http_client=http_client,
@@ -174,7 +176,9 @@ async def test_kiwoom_rest_oauth_caching_and_tr_requests() -> None:
     # OAuth token fetched only once and cached across all 4 TR calls
     assert token_calls == 1
     order_req = next(
-        r for r in recorded_requests if r[0] == "/api/dostk/ordr" and r[1].get("api-id") == "kt10000"
+        r
+        for r in recorded_requests
+        if r[0] == "/api/dostk/ordr" and r[1].get("api-id") == "kt10000"
     )
     assert order_req[1]["authorization"] == "Bearer mock-bearer-token"
     assert order_req[2]["stk_cd"] == "005930"
