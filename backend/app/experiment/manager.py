@@ -43,6 +43,7 @@ from app.models.schemas import (
 )
 from app.risk.manager import RiskManager, RiskViolationError
 from app.strategies.indicators import compute_atr, compute_sma
+from app.strategies.news_catalyst import NewsCatalystStrategy
 
 KST = ZoneInfo("Asia/Seoul")
 DEFAULT_EXPERIMENT_DIR = (
@@ -396,10 +397,30 @@ class MockExperimentManager:
                         continue
 
                 # 2) Evaluate strategy signal
-                bt_req = _to_backtest_request(config, symbol=symbol, days=len(df))
-                strategy = create_strategy(bt_req)
-                signals = strategy.generate_signals(df)
-                latest_signal = int(signals.iloc[-1])
+                live_detail: str | None = None
+                if config.strategy == StrategyName.NEWS_CATALYST:
+                    news_strat = NewsCatalystStrategy(
+                        short_window=config.short_window,
+                        long_window=config.long_window,
+                        buy_threshold=config.news_buy_threshold,
+                        sell_threshold=config.news_sell_threshold,
+                        news_weight=config.news_weight,
+                        flow_weight=config.flow_weight,
+                        global_weight=config.global_weight,
+                        price_weight=config.price_weight,
+                    )
+                    if config.use_global_intel:
+                        latest_signal, _score, live_detail = news_strat.evaluate_live_signal(
+                            df, intel, symbol, flow=flow
+                        )
+                    else:
+                        signals = news_strat.generate_signals(df)
+                        latest_signal = int(signals.iloc[-1])
+                else:
+                    bt_req = _to_backtest_request(config, symbol=symbol, days=len(df))
+                    strategy = create_strategy(bt_req)
+                    signals = strategy.generate_signals(df)
+                    latest_signal = int(signals.iloc[-1])
 
                 if latest_signal == 0:
                     session_logs.append(
@@ -408,7 +429,7 @@ class MockExperimentManager:
                             symbol,
                             "HOLD",
                             price=ref_price,
-                            detail=f"No signal ({config.strategy.value})",
+                            detail=live_detail or f"No signal ({config.strategy.value})",
                         )
                     )
                     continue
@@ -436,8 +457,13 @@ class MockExperimentManager:
                             )
                         )
                         continue
+                    effective_trend_win = (
+                        min(config.trend_ma_window, 20)
+                        if config.strategy == StrategyName.NEWS_CATALYST
+                        else config.trend_ma_window
+                    )
                     if config.use_regime_filter:
-                        regime_sma = compute_sma(df["close"], config.trend_ma_window)
+                        regime_sma = compute_sma(df["close"], effective_trend_win)
                         latest_sma = regime_sma.iloc[-1]
                         if pd.notna(latest_sma) and ref_price < float(latest_sma):
                             session_logs.append(
@@ -448,7 +474,7 @@ class MockExperimentManager:
                                     price=ref_price,
                                     detail=(
                                         f"Close {ref_price:,.0f} < SMA"
-                                        f"{config.trend_ma_window} {float(latest_sma):,.0f}"
+                                        f"{effective_trend_win} {float(latest_sma):,.0f}"
                                     ),
                                 )
                             )
@@ -508,6 +534,9 @@ class MockExperimentManager:
                         continue
 
                     if dry_run:
+                        detail_buy = f"Vol {realized_vol:.1%}, alloc {alloc:.2f}"
+                        if live_detail:
+                            detail_buy = f"{detail_buy} · {live_detail}"
                         session_logs.append(
                             self._log_action(
                                 today,
@@ -515,7 +544,7 @@ class MockExperimentManager:
                                 "DRY_RUN_BUY",
                                 quantity=qty,
                                 price=ref_price,
-                                detail=f"Vol {realized_vol:.1%}, alloc {alloc:.2f}",
+                                detail=detail_buy,
                             )
                         )
                         continue
@@ -535,6 +564,8 @@ class MockExperimentManager:
                     )
                     if log_entry.action == "ORDER_BUY":
                         state.position_peaks[symbol] = max(ref_price, log_entry.price)
+                        if live_detail:
+                            log_entry.detail = f"{log_entry.detail} · {live_detail}"
                     session_logs.append(log_entry)
                 else:
                     if held is None or held.quantity <= 0:
@@ -544,7 +575,7 @@ class MockExperimentManager:
                                 symbol,
                                 "SKIP_SELL",
                                 price=ref_price,
-                                detail="No position held",
+                                detail=live_detail or "No position held",
                             )
                         )
                         continue
@@ -567,7 +598,7 @@ class MockExperimentManager:
                                 "DRY_RUN_SELL",
                                 quantity=held.quantity,
                                 price=ref_price,
-                                detail="Signal exit simulation",
+                                detail=live_detail or "Signal exit simulation",
                             )
                         )
                         continue
@@ -586,6 +617,8 @@ class MockExperimentManager:
                     )
                     if log_entry.action == "ORDER_SELL":
                         state.position_peaks.pop(symbol, None)
+                        if live_detail:
+                            log_entry.detail = f"{log_entry.detail} · {live_detail}"
                     session_logs.append(log_entry)
 
             if not dry_run:
@@ -608,6 +641,7 @@ class MockExperimentManager:
                     "risk_off_reasons": intel.risk_off_reasons,
                     "macro_indicators": [m.model_dump() for m in intel.macro_indicators],
                     "top_headlines": [h.model_dump() for h in intel.headlines[:3]],
+                    "symbol_news": {k: v.model_dump() for k, v in intel.symbol_news.items()},
                 },
                 "actions": [log.model_dump() for log in session_logs],
             }
@@ -774,11 +808,14 @@ class MockExperimentManager:
         top_wf: dict[str, Any],
         top_params: dict[str, float | int | bool],
         intel_regime: str = "NEUTRAL",
+        intel_combined_score: float = 0.0,
     ) -> TuningRecord:
         prev_strategy = config.strategy
         changes: dict[str, dict[str, Any]] = {}
 
-        if not config.auto_tune or not ranked_strategies:
+        if not config.auto_tune or (
+            not ranked_strategies and config.strategy != StrategyName.NEWS_CATALYST
+        ):
             return TuningRecord(
                 date=today,
                 action="KEEP",
@@ -808,6 +845,14 @@ class MockExperimentManager:
             if not config.use_regime_filter:
                 changes["use_regime_filter"] = {"from": False, "to": True}
                 config.use_regime_filter = True
+            if config.strategy == StrategyName.NEWS_CATALYST:
+                new_thr = min(0.40, round(config.news_buy_threshold + 0.04, 2))
+                if new_thr != config.news_buy_threshold:
+                    changes["news_buy_threshold"] = {
+                        "from": config.news_buy_threshold,
+                        "to": new_thr,
+                    }
+                    config.news_buy_threshold = new_thr
 
             return TuningRecord(
                 date=today,
@@ -817,10 +862,99 @@ class MockExperimentManager:
                 changes=changes,
                 reason=(
                     f"손실/낙폭 방어 발동 (MDD {mdd_pct:.2f}%, 일간 {daily_return_pct:+.2f}%): "
-                    f"변동성 타겟·ATR 손절을 보수적으로 축소했습니다."
+                    f"변동성 타겟·ATR 손절·진입 기준을 보수적으로 축소했습니다."
                 ),
                 evidence_oos_sharpe=float(cur_wf.get("avg_oos_sharpe", 0.0)),
                 evidence_overfit_risk=str(cur_wf.get("overfit_risk", "MODERATE")),
+            )
+
+        # Rule 2 (News-First Adaptive Tuning): keep news_catalyst over stale chart backtests
+        if config.strategy == StrategyName.NEWS_CATALYST:
+            cur_oos_sharpe = float(cur_wf.get("avg_oos_sharpe", 0.0))
+            cur_risk = str(cur_wf.get("overfit_risk", "MODERATE"))
+            if intel_regime == "RISK_OFF" or (
+                intel_regime == "CAUTION" and intel_combined_score <= -0.20
+            ):
+                new_thr = min(0.35, max(config.news_buy_threshold, 0.28))
+                new_sl = min(config.stop_loss_atr_mult, 1.8)
+                if new_thr != config.news_buy_threshold:
+                    changes["news_buy_threshold"] = {
+                        "from": config.news_buy_threshold,
+                        "to": new_thr,
+                    }
+                    config.news_buy_threshold = new_thr
+                if new_sl != config.stop_loss_atr_mult:
+                    changes["stop_loss_atr_mult"] = {
+                        "from": config.stop_loss_atr_mult,
+                        "to": new_sl,
+                    }
+                    config.stop_loss_atr_mult = new_sl
+                if changes:
+                    return TuningRecord(
+                        date=today,
+                        action="TUNE_PARAMS",
+                        previous_strategy=prev_strategy,
+                        new_strategy=config.strategy,
+                        changes=changes,
+                        reason=(
+                            f"글로벌 매크로/뉴스 경계 국면({intel_regime}, "
+                            f"{intel_combined_score:+.2f})에 맞춰 뉴스 매수 문턱과 "
+                            f"손절선을 강화했습니다."
+                        ),
+                        evidence_oos_sharpe=cur_oos_sharpe,
+                        evidence_overfit_risk=cur_risk,
+                    )
+            elif (
+                intel_regime == "RISK_ON"
+                and mdd_pct < 2.0
+                and daily_return_pct >= 0.0
+                and (config.news_buy_threshold > 0.20 or config.stop_loss_atr_mult < 2.0)
+            ):
+                new_thr = max(0.20, round(config.news_buy_threshold - 0.02, 2))
+                new_sl = (
+                    max(config.stop_loss_atr_mult, 2.0)
+                    if config.stop_loss_atr_mult < 2.0
+                    else config.stop_loss_atr_mult
+                )
+                if new_thr != config.news_buy_threshold:
+                    changes["news_buy_threshold"] = {
+                        "from": config.news_buy_threshold,
+                        "to": new_thr,
+                    }
+                    config.news_buy_threshold = new_thr
+                if new_sl != config.stop_loss_atr_mult:
+                    changes["stop_loss_atr_mult"] = {
+                        "from": config.stop_loss_atr_mult,
+                        "to": new_sl,
+                    }
+                    config.stop_loss_atr_mult = new_sl
+                if changes:
+                    return TuningRecord(
+                        date=today,
+                        action="TUNE_PARAMS",
+                        previous_strategy=prev_strategy,
+                        new_strategy=config.strategy,
+                        changes=changes,
+                        reason=(
+                            f"글로벌 우호 국면(RISK_ON, {intel_combined_score:+.2f}) 및 "
+                            f"안정적 손익을 반영해 뉴스 진입 민감도를 소폭 완화했습니다."
+                        ),
+                        evidence_oos_sharpe=cur_oos_sharpe,
+                        evidence_overfit_risk=cur_risk,
+                    )
+
+            return TuningRecord(
+                date=today,
+                action="KEEP",
+                previous_strategy=prev_strategy,
+                new_strategy=config.strategy,
+                reason=(
+                    f"최신 뉴스·수급 주도형(`news_catalyst`) 유지 — 실시간 뉴스/수급 "
+                    f"({intel_regime}, {intel_combined_score:+.2f}) 및 최근 "
+                    f"{config.learning_window_days}일 단기 추세 점검 완료."
+                ),
+                evidence_oos_sharpe=cur_oos_sharpe,
+                evidence_overfit_risk=cur_risk,
             )
 
         # Rule 2: Guarded strategy switch (cooldown + non-HIGH OOS + >= +0.25 OOS Sharpe gain)
@@ -1015,16 +1149,23 @@ class MockExperimentManager:
                 else 0.0
             )
 
-            # Aggregate 4-strategy comparison across KOSPI 8 universe
-            strat_buckets: dict[StrategyName, list[Any]] = defaultdict(list)
+            # Aggregate recent-window 4-strategy reference across KOSPI 8 universe
+            recent_frames: dict[str, pd.DataFrame] = {}
+            wf_frames: dict[str, pd.DataFrame] = {}
+            wf_len = max(95, config.learning_window_days + 35)
             for sym, df in frames.items():
-                if len(df) < 60:
+                recent_frames[sym] = df.tail(config.learning_window_days).reset_index(drop=True)
+                wf_frames[sym] = df.tail(wf_len).reset_index(drop=True)
+
+            strat_buckets: dict[StrategyName, list[Any]] = defaultdict(list)
+            for sym, recent_df in recent_frames.items():
+                if len(recent_df) < 60:
                     continue
                 cmp_res = engine.compare_strategies(
-                    df,
+                    recent_df,
                     StrategyCompareRequest(
                         symbol=sym,
-                        days=len(df),
+                        days=len(recent_df),
                         use_regime_filter=config.use_regime_filter,
                         stop_loss_atr_mult=config.stop_loss_atr_mult,
                         trailing_stop_atr_mult=config.trailing_stop_atr_mult,
@@ -1051,12 +1192,12 @@ class MockExperimentManager:
             ranked_strategies.sort(key=lambda r: r["avg_score"], reverse=True)
 
             cur_wf, cur_params = self._aggregate_universe_wf(
-                engine, frames, config, config.strategy
+                engine, wf_frames, config, config.strategy
             )
             if ranked_strategies and ranked_strategies[0]["strategy"] != config.strategy.value:
                 top_strat = StrategyName(str(ranked_strategies[0]["strategy"]))
                 top_wf, top_params = self._aggregate_universe_wf(
-                    engine, frames, config, top_strat
+                    engine, wf_frames, config, top_strat
                 )
             else:
                 top_wf, top_params = cur_wf, cur_params
@@ -1073,6 +1214,7 @@ class MockExperimentManager:
                 top_wf=top_wf,
                 top_params=top_params,
                 intel_regime=intel.regime,
+                intel_combined_score=intel.combined_score,
             )
 
             trades_today = sum(
@@ -1228,6 +1370,24 @@ class MockExperimentManager:
                     lines.append(
                         f"  - {KOSPI8_NAME_MAP.get(sym, sym)}({sym}): {fl.summary}"
                     )
+            if intel.symbol_news:
+                lines.extend(
+                    [
+                        "",
+                        "- **종목별 최신 뉴스 감성 (한국어 + 외신)**:",
+                        "  | 종목 | 성향 | 감성 점수 | 주요 헤드라인 |",
+                        "  | --- | --- | ---: | --- |",
+                    ]
+                )
+                for sym in config.symbols:
+                    sn = intel.symbol_news.get(sym)
+                    if sn is None or sn.headline_count == 0:
+                        continue
+                    headline_clean = sn.top_headline.replace("|", "/")
+                    lines.append(
+                        f"  | {sn.name} ({sn.symbol}) | `{sn.bias}` | "
+                        f"{sn.sentiment_score:+.2f} | {headline_clean} ({sn.top_source}) |"
+                    )
             lines.append("")
 
         lines.append("## 1. 보유 포지션 현황")
@@ -1260,7 +1420,8 @@ class MockExperimentManager:
         lines.extend(
             [
                 "",
-                "## 3. 8종목 4대 전략 비교 & Walk-Forward 검증",
+                f"## 3. 최근 {config.learning_window_days}거래일 기본 학습 참고 "
+                "(과거 백테스트 과신 방지)",
                 "| 순위 | 전략 | 평균 수익률 | B&H 대비 Alpha | 평균 MDD | 평균 샤프 | 종합 점수 |",
                 "| ---: | --- | ---: | ---: | ---: | ---: | ---: |",
             ]
@@ -1305,6 +1466,8 @@ class MockExperimentManager:
                 "## 5. 다음 거래일 운용 설정",
                 (
                     f"- 활성 전략: `{config.strategy.value}` | "
+                    f"학습 윈도우: `최근 {config.learning_window_days}거래일` | "
+                    f"뉴스 매수 문턱: `{config.news_buy_threshold:+.2f}` | "
                     f"하락장 필터: `{config.use_regime_filter}` | "
                     f"ATR 손절/트레일링: `{config.stop_loss_atr_mult}x / "
                     f"{config.trailing_stop_atr_mult}x` | "

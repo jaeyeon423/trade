@@ -14,12 +14,14 @@ from urllib.parse import quote
 import httpx
 
 from app.market_intel.models import (
+    SYMBOL_NAME_MAP,
     SYMBOL_SECTOR_MAP,
     GlobalIntelSnapshot,
     InvestorFlow,
     MacroIndicator,
     NewsHeadline,
     SymbolIntelDecision,
+    SymbolNewsSummary,
 )
 
 MACRO_SYMBOLS: tuple[tuple[str, str], ...] = (
@@ -75,10 +77,19 @@ STRONG_BEARISH: tuple[tuple[str, float], ...] = (
     ("missile", -0.6),
     ("downgrade", -0.6),
     ("downgrades", -0.6),
+    ("miss estimates", -0.65),
     ("misses estimates", -0.65),
     ("guidance cut", -0.7),
     ("inflation surge", -0.6),
     ("stagflation", -0.7),
+    ("cancels", -0.65),
+    ("scraps", -0.65),
+    ("oversupply", -0.6),
+    ("glut", -0.55),
+    ("slumps", -0.6),
+    ("curbs", -0.6),
+    ("ban", -0.65),
+    ("peak cycle", -0.55),
 )
 
 MODERATE_BEARISH: tuple[tuple[str, float], ...] = (
@@ -144,6 +155,114 @@ CONTRAST_REBOUND_PHRASES: tuple[str, ...] = (
     "recovers losses",
     "bucks trend",
     "shakes off",
+    "에도 반등",
+    "에도 상승",
+    "에도 강세",
+    "딛고 반등",
+    "딛고 상승",
+)
+
+KO_STRONG_BEARISH: tuple[tuple[str, float], ...] = (
+    ("수출규제", -0.7),
+    ("수출 규제", -0.7),
+    ("수출 제한", -0.65),
+    ("수출제한", -0.65),
+    ("공장 철회", -0.7),
+    ("계획 철회", -0.65),
+    ("투자 철회", -0.65),
+    ("투자 무산", -0.65),
+    ("자사주 매입 종료", -0.6),
+    ("자사주 종료", -0.55),
+    ("자사주 소진", -0.55),
+    ("급락", -0.65),
+    ("폭락", -0.75),
+    ("어닝쇼크", -0.7),
+    ("적자전환", -0.7),
+    ("적자 전환", -0.7),
+    ("공급과잉", -0.6),
+    ("공급 과잉", -0.6),
+    ("고점론", -0.55),
+    ("정점론", -0.55),
+    ("목표가 하향", -0.6),
+    ("투자의견 하향", -0.6),
+    ("금리인상", -0.6),
+    ("금리 인상", -0.6),
+    ("관세 폭탄", -0.65),
+    ("관세 인상", -0.6),
+    ("실적 부진", -0.55),
+    ("수주 취소", -0.65),
+    ("리콜", -0.5),
+)
+
+KO_MODERATE_BEARISH: tuple[tuple[str, float], ...] = (
+    ("하락", -0.3),
+    ("약세", -0.3),
+    ("둔화", -0.35),
+    ("우려", -0.3),
+    ("매도세", -0.35),
+    ("순매도", -0.3),
+    ("하향", -0.35),
+    ("철회", -0.4),
+    ("지연", -0.3),
+    ("악재", -0.45),
+    ("불확실성", -0.25),
+    ("조정", -0.2),
+)
+
+KO_STRONG_BULLISH: tuple[tuple[str, float], ...] = (
+    ("어닝서프라이즈", 0.7),
+    ("어닝 서프라이즈", 0.7),
+    ("대규모 수주", 0.65),
+    ("신고가", 0.65),
+    ("급등", 0.6),
+    ("폭등", 0.65),
+    ("목표가 상향", 0.6),
+    ("투자의견 상향", 0.6),
+    ("자사주 매입", 0.55),
+    ("자사주 소각", 0.6),
+    ("배당 확대", 0.55),
+    ("흑자전환", 0.65),
+    ("흑자 전환", 0.65),
+    ("금리인하", 0.6),
+    ("금리 인하", 0.6),
+    ("수출 호조", 0.55),
+    ("hbm 수주", 0.65),
+    ("사상 최대", 0.65),
+    ("최대 실적", 0.65),
+    ("관세 유예", 0.65),
+)
+
+KO_MODERATE_BULLISH: tuple[tuple[str, float], ...] = (
+    ("상승", 0.3),
+    ("강세", 0.35),
+    ("반등", 0.35),
+    ("돌파", 0.35),
+    ("호재", 0.45),
+    ("수주", 0.35),
+    ("상향", 0.35),
+    ("순매수", 0.35),
+    ("성장", 0.25),
+    ("개선", 0.3),
+    ("회복", 0.3),
+)
+
+SYMBOL_NEWS_QUERIES: tuple[tuple[str, str], ...] = (
+    ("005930", '삼성전자 주가 OR "Samsung Electronics" stock when:3d'),
+    ("000660", 'SK하이닉스 주가 OR "SK Hynix" stock when:3d'),
+    ("035420", "네이버 주가 OR NAVER 주식 when:3d"),
+    ("035720", "카카오 주가 OR Kakao 주식 when:3d"),
+    ("005380", '현대차 주가 OR "Hyundai Motor" stock when:3d'),
+    ("000270", "기아 주가 OR Kia 주식 when:3d"),
+    ("105560", 'KB금융 주가 OR "KB Financial" when:3d'),
+    ("068270", "셀트리온 주가 OR Celltrion stock when:3d"),
+)
+
+SYMBOL_NEWS_FEEDS: tuple[tuple[str, str], ...] = tuple(
+    (
+        sym,
+        f"https://news.google.com/rss/search?q={quote(q)}&hl=ko&gl=KR&ceid=KR:ko",
+    )
+    for sym, q in SYMBOL_NEWS_QUERIES
 )
 
 SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -183,23 +302,78 @@ def _match_keywords(
     return score, matched
 
 
+def _match_ko_keywords(
+    lowered: str,
+    lexicon: tuple[tuple[str, float], ...],
+    *,
+    skip_phrases: set[str] | None = None,
+) -> tuple[float, list[str]]:
+    score = 0.0
+    matched: list[str] = []
+    skips = skip_phrases or set()
+    for phrase, weight in lexicon:
+        if phrase in skips:
+            continue
+        if phrase in lowered:
+            score += weight
+            matched.append(phrase)
+    return score, matched
+
+
 def score_headline(title: str) -> tuple[float, list[str]]:
-    """Score an English financial news headline in [-1.0, 1.0] with contrast handling."""
+    """Score an English or Korean financial news headline in [-1.0, 1.0]."""
     lowered = title.lower()
     bear_strong, bear_s_kw = _match_keywords(lowered, STRONG_BEARISH)
     bear_mod, bear_m_kw = _match_keywords(lowered, MODERATE_BEARISH)
     bull_strong, bull_s_kw = _match_keywords(lowered, STRONG_BULLISH)
     bull_mod, bull_m_kw = _match_keywords(lowered, MODERATE_BULLISH)
 
-    bear_total = bear_strong + bear_mod
-    bull_total = bull_strong + bull_mod
+    ko_bear_strong, ko_bs_kw = _match_ko_keywords(lowered, KO_STRONG_BEARISH)
+    ko_bear_mod_skip: set[str] = set()
+    if "목표가 하향" in ko_bs_kw or "투자의견 하향" in ko_bs_kw:
+        ko_bear_mod_skip.add("하향")
+    if any("철회" in kw for kw in ko_bs_kw):
+        ko_bear_mod_skip.add("철회")
+    ko_bear_mod, ko_bm_kw = _match_ko_keywords(
+        lowered, KO_MODERATE_BEARISH, skip_phrases=ko_bear_mod_skip
+    )
+
+    ko_bull_strong_skip: set[str] = set()
+    if "자사주 매입" in lowered and any(
+        neg in lowered for neg in ("종료", "소진", "중단", "철회")
+    ):
+        ko_bull_strong_skip.add("자사주 매입")
+    ko_bull_strong, ko_us_kw = _match_ko_keywords(
+        lowered, KO_STRONG_BULLISH, skip_phrases=ko_bull_strong_skip
+    )
+
+    ko_bull_mod_skip: set[str] = set()
+    if "수주 취소" in ko_bs_kw or "대규모 수주" in ko_us_kw or "hbm 수주" in ko_us_kw:
+        ko_bull_mod_skip.add("수주")
+    if "목표가 상향" in ko_us_kw or "투자의견 상향" in ko_us_kw:
+        ko_bull_mod_skip.add("상향")
+    ko_bull_mod, ko_um_kw = _match_ko_keywords(
+        lowered, KO_MODERATE_BULLISH, skip_phrases=ko_bull_mod_skip
+    )
+
+    bear_total = bear_strong + bear_mod + ko_bear_strong + ko_bear_mod
+    bull_total = bull_strong + bull_mod + ko_bull_strong + ko_bull_mod
 
     has_contrast = any(phrase in lowered for phrase in CONTRAST_REBOUND_PHRASES)
     if has_contrast and bull_total > 0 and bear_total < 0:
         bear_total *= 0.4
 
     raw = max(-1.0, min(1.0, bull_total + bear_total))
-    matched = bull_s_kw + bull_m_kw + bear_s_kw + bear_m_kw
+    matched = (
+        bull_s_kw
+        + bull_m_kw
+        + ko_us_kw
+        + ko_um_kw
+        + bear_s_kw
+        + bear_m_kw
+        + ko_bs_kw
+        + ko_bm_kw
+    )
     # Deduplicate preserving order
     seen: set[str] = set()
     uniq_matched: list[str] = []
@@ -233,6 +407,12 @@ def evaluate_symbol_intel(
     macro_map = {m.symbol: m for m in intel.macro_indicators}
     sox_1d = macro_map["^SOX"].change_1d_pct if "^SOX" in macro_map else 0.0
     sector_score = intel.sector_scores.get(sector, intel.news_score)
+    sym_news = intel.symbol_news.get(symbol)
+    sym_news_score = (
+        sym_news.sentiment_score
+        if (sym_news is not None and sym_news.headline_count > 0)
+        else sector_score
+    )
 
     block_reasons: list[str] = []
     if intel.regime == "RISK_OFF":
@@ -245,6 +425,11 @@ def evaluate_symbol_intel(
         )
     elif sector_score <= -0.55:
         block_reasons.append(f"{sector} 섹터 해외뉴스 급락({sector_score:+.2f})")
+
+    if sym_news is not None and sym_news.headline_count > 0 and sym_news.sentiment_score <= -0.35:
+        block_reasons.append(
+            f"{sym_news.name} 개별 악재 뉴스({sym_news.sentiment_score:+.2f})"
+        )
 
     if (
         flow is not None
@@ -266,7 +451,14 @@ def evaluate_symbol_intel(
         elif flow.foreign_net_1d < 0 and flow.foreign_net_3d < 0:
             size_mult = round(size_mult * 0.7, 2)
 
-    force_exit = (
+    severe_symbol_news_loss = (
+        held_return_pct is not None
+        and held_return_pct <= -1.0
+        and sym_news is not None
+        and sym_news.headline_count > 0
+        and sym_news.sentiment_score <= -0.45
+    )
+    force_exit = severe_symbol_news_loss or (
         held_return_pct is not None
         and held_return_pct <= -1.5
         and intel.regime == "RISK_OFF"
@@ -278,17 +470,25 @@ def evaluate_symbol_intel(
     )
 
     if force_exit:
-        reason = (
-            f"RISK_OFF({intel.combined_score:+.2f}) + 평가손실 {held_return_pct:+.2f}% "
-            f"+ 섹터/수급 악화로 방어 청산"
-        )
+        assert held_return_pct is not None
+        if severe_symbol_news_loss and intel.regime != "RISK_OFF":
+            reason = (
+                f"{SYMBOL_NAME_MAP.get(symbol, symbol)} 악재 뉴스({sym_news_score:+.2f}) "
+                f"+ 평가손실 {held_return_pct:+.2f}%로 방어 청산"
+            )
+        else:
+            reason = (
+                f"RISK_OFF({intel.combined_score:+.2f}) + 평가손실 {held_return_pct:+.2f}% "
+                f"+ 섹터/수급 악화로 방어 청산"
+            )
     elif not allow_buy:
         reason = " / ".join(block_reasons)
     else:
         flow_note = f", 수급 {flow.flow_score:+.2f}" if flow is not None else ""
+        news_note = f", 종목뉴스 {sym_news_score:+.2f}" if sym_news is not None else ""
         reason = (
             f"{intel.regime} (종합 {intel.combined_score:+.2f}, 비중 {size_mult:.2f}x"
-            f"{flow_note})"
+            f"{news_note}{flow_note})"
         )
 
     return SymbolIntelDecision(
@@ -299,6 +499,7 @@ def evaluate_symbol_intel(
         stop_multiplier=stop_mult,
         force_defensive_exit=force_exit,
         reason=reason,
+        symbol_news_score=round(sym_news_score, 2),
     )
 
 
@@ -347,12 +548,15 @@ class GlobalMarketIntelService:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; KiwoomQuantDesk/1.0)"}
         owns_client = self._http is None
         client = self._http or httpx.AsyncClient(
-            timeout=8.0, headers=headers, follow_redirects=True
+            timeout=6.0, headers=headers, follow_redirects=True
         )
         try:
             macro_task = self._fetch_macro(client)
             news_task = self._fetch_foreign_news(client)
-            indicators, headlines = await asyncio.gather(macro_task, news_task)
+            symbol_news_task = self._fetch_symbol_news(client)
+            indicators, headlines, symbol_news = await asyncio.gather(
+                macro_task, news_task, symbol_news_task
+            )
         finally:
             if owns_client:
                 await client.aclose()
@@ -424,6 +628,7 @@ class GlobalMarketIntelService:
             macro_score=round(macro_score, 2),
             news_score=round(news_score, 2),
             sector_scores=sector_scores,
+            symbol_news=symbol_news,
             combined_score=combined,
             regime=regime,
             buy_size_multiplier=buy_mult,
@@ -582,3 +787,72 @@ class GlobalMarketIntelService:
         # Prioritize headlines with strong matched catalysts first, keeping up to 10
         merged.sort(key=lambda h: abs(h.sentiment_score), reverse=True)
         return merged[:10]
+
+    async def _fetch_symbol_news(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, SymbolNewsSummary]:
+        async def _one(symbol: str, url: str) -> SymbolNewsSummary:
+            name = SYMBOL_NAME_MAP.get(symbol, symbol)
+            try:
+                resp = await client.get(url)
+                if resp.status_code != 200 or len(resp.content) > 512_000:
+                    return SymbolNewsSummary(symbol=symbol, name=name)
+                root = ET.fromstring(resp.text)
+                items = root.findall(".//item")
+                scored: list[tuple[str, str, float, list[str]]] = []
+                seen_titles: set[str] = set()
+                for item in items[:6]:
+                    raw_title = (item.findtext("title") or "").strip()
+                    if not raw_title:
+                        continue
+                    source_el = item.find("source")
+                    source = (source_el.text or "").strip() if source_el is not None else ""
+                    if not source and " - " in raw_title:
+                        raw_title, source = raw_title.rsplit(" - ", 1)
+                    norm = raw_title.lower().strip()
+                    if norm in seen_titles:
+                        continue
+                    seen_titles.add(norm)
+                    score, keywords = score_headline(raw_title)
+                    scored.append((raw_title[:240], source[:60] or "News", score, keywords))
+
+                if not scored:
+                    return SymbolNewsSummary(symbol=symbol, name=name)
+
+                weighted_sum = 0.0
+                weight_total = 0.0
+                catalysts: list[str] = []
+                cat_seen: set[str] = set()
+                for _t, _s, sc, kws in scored:
+                    w = 1.5 if abs(sc) >= 0.3 else 1.0
+                    weighted_sum += sc * w
+                    weight_total += w
+                    for kw in kws:
+                        if kw not in cat_seen:
+                            cat_seen.add(kw)
+                            catalysts.append(kw)
+
+                avg_score = round(_clamp(weighted_sum / max(weight_total, 1.0), -1.0, 1.0), 2)
+                if avg_score >= 0.18:
+                    bias: Literal["BULLISH", "NEUTRAL", "BEARISH"] = "BULLISH"
+                elif avg_score <= -0.18:
+                    bias = "BEARISH"
+                else:
+                    bias = "NEUTRAL"
+
+                top_entry = max(scored, key=lambda x: abs(x[2]))
+                return SymbolNewsSummary(
+                    symbol=symbol,
+                    name=name,
+                    sentiment_score=avg_score,
+                    headline_count=len(scored),
+                    bias=bias,
+                    top_headline=top_entry[0],
+                    top_source=top_entry[1],
+                    catalysts=catalysts[:6],
+                )
+            except Exception:
+                return SymbolNewsSummary(symbol=symbol, name=name)
+
+        summaries = await asyncio.gather(*(_one(sym, url) for sym, url in SYMBOL_NEWS_FEEDS))
+        return {summary.symbol: summary for summary in summaries}

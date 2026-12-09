@@ -2,6 +2,7 @@ export type OrderSide = "BUY" | "SELL";
 export type OrderType = "LIMIT" | "MARKET";
 export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED" | "REJECTED";
 export type StrategyName =
+  | "news_catalyst"
   | "sma_crossover"
   | "rsi_mean_reversion"
   | "volatility_breakout"
@@ -153,6 +154,17 @@ export interface NewsHeadline {
   matched_keywords: string[];
 }
 
+export interface SymbolNewsSummary {
+  symbol: string;
+  name: string;
+  sentiment_score: number;
+  headline_count: number;
+  bias: "BULLISH" | "NEUTRAL" | "BEARISH";
+  top_headline: string;
+  top_source: string;
+  catalysts: string[];
+}
+
 export interface GlobalIntelSnapshot {
   fetched_at: string;
   macro_indicators: MacroIndicator[];
@@ -160,6 +172,7 @@ export interface GlobalIntelSnapshot {
   macro_score: number;
   news_score: number;
   sector_scores: Record<string, number>;
+  symbol_news?: Record<string, SymbolNewsSummary>;
   combined_score: number;
   regime: "RISK_OFF" | "CAUTION" | "NEUTRAL" | "RISK_ON";
   buy_size_multiplier: number;

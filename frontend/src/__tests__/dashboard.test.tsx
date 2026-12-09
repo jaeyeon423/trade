@@ -382,6 +382,28 @@ describe("BacktestPanel", () => {
       macro_score: -0.65,
       news_score: -0.75,
       sector_scores: { semiconductor: -0.75 },
+      symbol_news: {
+        "000660": {
+          symbol: "000660",
+          name: "SK하이닉스",
+          sentiment_score: -0.65,
+          headline_count: 4,
+          bias: "BEARISH",
+          top_headline: "SK하이닉스 자사주 매입 종료 임박·수출규제 우려",
+          top_source: "한국경제",
+          catalysts: ["수출규제", "자사주 매입 종료"],
+        },
+        "005380": {
+          symbol: "005380",
+          name: "현대차",
+          sentiment_score: 0.45,
+          headline_count: 3,
+          bias: "BULLISH",
+          top_headline: "현대차 북미 판매 호조 상승",
+          top_source: "매일경제",
+          catalysts: ["상승"],
+        },
+      },
       combined_score: -0.7,
       regime: "RISK_OFF",
       buy_size_multiplier: 0.0,
@@ -390,12 +412,18 @@ describe("BacktestPanel", () => {
       degraded: false,
     };
 
-    render(<GlobalIntelCard intel={mockIntel} />);
+    const onSelectSymbol = vi.fn();
+    render(<GlobalIntelCard intel={mockIntel} onSelectSymbol={onSelectSymbol} />);
     expect(screen.getByText(/RISK_OFF \(매수 중단\)/i)).toBeInTheDocument();
     expect(screen.getByText("신규 매수 차단")).toBeInTheDocument();
     expect(screen.getByText("ATR 손절 강화")).toBeInTheDocument();
     expect(screen.getByText("NASDAQ")).toBeInTheDocument();
     expect(screen.getByText("SOX 반도체")).toBeInTheDocument();
     expect(screen.getByText(/Fed Signals Rate Hike/i)).toBeInTheDocument();
+    expect(screen.getByText("SK하이닉스")).toBeInTheDocument();
+    expect(screen.getByText("현대차")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /SK하이닉스/i }));
+    expect(onSelectSymbol).toHaveBeenCalledWith("000660");
   });
 });

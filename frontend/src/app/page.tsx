@@ -66,7 +66,7 @@ export default function DashboardPage() {
   const [walkForwardResult, setWalkForwardResult] = useState<WalkForwardResult | null>(null);
   const [compareResult, setCompareResult] = useState<StrategyCompareResult | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
-  const [botStrategy, setBotStrategy] = useState<StrategyName>("volatility_breakout");
+  const [botStrategy, setBotStrategy] = useState<StrategyName>("news_catalyst");
   const [botRegimeFilter, setBotRegimeFilter] = useState(true);
   const [botStopLossAtr, setBotStopLossAtr] = useState(2.0);
   const [botTrailingAtr, setBotTrailingAtr] = useState(2.5);
@@ -277,7 +277,7 @@ export default function DashboardPage() {
           breakout_k: 0.5,
           use_noise_filter: true,
           momentum_window: 60,
-          trend_ma_window: 60,
+          trend_ma_window: botStrategy === "news_catalyst" ? 20 : 60,
           use_regime_filter: botRegimeFilter,
           use_global_intel: botGlobalIntel,
           stop_loss_atr_mult: botStopLossAtr,
@@ -391,7 +391,10 @@ export default function DashboardPage() {
         {activeTab === "terminal" ? (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <div className="space-y-5 lg:col-span-8">
-              <GlobalIntelCard intel={marketIntel} />
+              <GlobalIntelCard
+                intel={marketIntel}
+                onSelectSymbol={setSelectedSymbol}
+              />
               <AccountOverview
                 account={account}
                 onSelectSymbol={setSelectedSymbol}
@@ -440,6 +443,7 @@ export default function DashboardPage() {
                       onChange={(e) => setBotStrategy(e.target.value as StrategyName)}
                       className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
                     >
+                      <option value="news_catalyst">최신 뉴스·수급 주도형 (추천)</option>
                       <option value="volatility_breakout">변동성 돌파 (노이즈 필터)</option>
                       <option value="dual_momentum">듀얼 모멘텀 (추세 필터)</option>
                       <option value="sma_crossover">SMA 크로스오버</option>

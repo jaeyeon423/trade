@@ -39,6 +39,7 @@ class StrategyName(StrEnum):
     RSI_MEAN_REVERSION = "rsi_mean_reversion"
     VOLATILITY_BREAKOUT = "volatility_breakout"
     DUAL_MOMENTUM = "dual_momentum"
+    NEWS_CATALYST = "news_catalyst"
 
 
 class OrderRequest(BaseModel):

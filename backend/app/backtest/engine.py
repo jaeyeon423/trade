@@ -23,6 +23,7 @@ from app.models.schemas import (
 from app.strategies.base import BaseStrategy
 from app.strategies.dual_momentum import DualMomentumStrategy
 from app.strategies.indicators import compute_atr, compute_sma
+from app.strategies.news_catalyst import NewsCatalystStrategy
 from app.strategies.rsi_mean_reversion import RsiMeanReversionStrategy
 from app.strategies.sma_crossover import SmaCrossoverStrategy
 from app.strategies.volatility_breakout import VolatilityBreakoutStrategy
@@ -30,6 +31,7 @@ from app.strategies.volatility_breakout import VolatilityBreakoutStrategy
 REQUIRED_COLUMNS = {"date", "open", "close"}
 
 STRATEGY_LABELS: dict[StrategyName, str] = {
+    StrategyName.NEWS_CATALYST: "최신 뉴스·수급 주도형",
     StrategyName.VOLATILITY_BREAKOUT: "변동성 돌파 + 노이즈 필터",
     StrategyName.DUAL_MOMENTUM: "듀얼 모멘텀 + 추세 필터",
     StrategyName.SMA_CROSSOVER: "SMA 골든/데드 크로스",
@@ -39,6 +41,11 @@ STRATEGY_LABELS: dict[StrategyName, str] = {
 
 def create_strategy(config: BacktestRequest | BotStartRequest) -> BaseStrategy:
     """Instantiate the configured strategy cleanly for both backtester and live AutoTrader."""
+    if config.strategy == StrategyName.NEWS_CATALYST:
+        return NewsCatalystStrategy(
+            short_window=config.short_window,
+            long_window=config.long_window,
+        )
     if config.strategy == StrategyName.SMA_CROSSOVER:
         return SmaCrossoverStrategy(
             short_window=config.short_window,
@@ -423,6 +430,12 @@ class BacktestEngine:
 
     @staticmethod
     def _candidate_grid(strategy: StrategyName) -> list[dict[str, float | int | bool]]:
+        if strategy == StrategyName.NEWS_CATALYST:
+            return [
+                {"short_window": 3, "long_window": 15},
+                {"short_window": 5, "long_window": 20},
+                {"short_window": 7, "long_window": 25},
+            ]
         if strategy == StrategyName.VOLATILITY_BREAKOUT:
             return [
                 {"breakout_k": 0.4, "use_noise_filter": True, "long_window": 20},

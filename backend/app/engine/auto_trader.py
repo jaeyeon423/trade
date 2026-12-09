@@ -30,6 +30,7 @@ from app.models.schemas import (
 from app.risk.manager import RiskManager, RiskViolationError
 from app.strategies.base import BaseStrategy
 from app.strategies.indicators import compute_atr, compute_sma
+from app.strategies.news_catalyst import NewsCatalystStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -350,24 +351,36 @@ class AutoTrader:
                             continue
 
                     # 2) Evaluate strategy signal
-                    signals = strategy.generate_signals(df)
-                    latest_signal = int(signals.iloc[-1])
+                    live_detail: str | None = None
+                    if isinstance(strategy, NewsCatalystStrategy) and config.use_global_intel:
+                        latest_signal, _score, live_detail = strategy.evaluate_live_signal(
+                            df, intel, symbol, flow=flow
+                        )
+                    else:
+                        signals = strategy.generate_signals(df)
+                        latest_signal = int(signals.iloc[-1])
 
                     if latest_signal == 0:
+                        hold_detail = live_detail or "No crossover/threshold trigger on latest bar"
                         self._record_event(
                             BotEvaluationEvent(
                                 symbol=symbol,
                                 strategy=strategy.name,
                                 signal=0,
                                 action="HOLD",
-                                detail="No crossover/threshold trigger on latest bar",
+                                detail=hold_detail,
                             )
                         )
                         continue
 
                     # 3) Downtrend Regime Filter & Global Intel Buy Block
+                    effective_trend_win = (
+                        min(config.trend_ma_window, 20)
+                        if isinstance(strategy, NewsCatalystStrategy)
+                        else config.trend_ma_window
+                    )
                     if latest_signal == 1 and config.use_regime_filter:
-                        regime_sma = compute_sma(df["close"], config.trend_ma_window)
+                        regime_sma = compute_sma(df["close"], effective_trend_win)
                         latest_sma = regime_sma.iloc[-1]
                         if pd.notna(latest_sma) and ref_price < float(latest_sma):
                             self._record_event(
@@ -377,7 +390,7 @@ class AutoTrader:
                                     signal=0,
                                     action="REGIME_BLOCKED",
                                     detail=(
-                                        f"Close {ref_price:,.0f} < SMA{config.trend_ma_window} "
+                                        f"Close {ref_price:,.0f} < SMA{effective_trend_win} "
                                         f"{float(latest_sma):,.0f}; buy suppressed"
                                     ),
                                 )
@@ -456,6 +469,7 @@ class AutoTrader:
                             detail=(
                                 f"{record.order_id} qty={record.quantity} "
                                 f"@ {record.filled_price:,.0f}"
+                                + (f" · {live_detail}" if live_detail else "")
                             ),
                         )
                     )

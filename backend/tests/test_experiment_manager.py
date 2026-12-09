@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -144,7 +145,89 @@ async def test_review_and_improve_writes_reports_and_tightens_defense_on_mdd(
     cfg = mgr.load_or_init_config(day2)
     assert cfg.target_volatility_pct == 13.0
     assert cfg.stop_loss_atr_mult == 1.5
-    assert cfg.strategy == StrategyName.VOLATILITY_BREAKOUT
+    assert cfg.news_buy_threshold == 0.26
+    assert cfg.strategy == StrategyName.NEWS_CATALYST
+
+
+async def test_news_catalyst_experiment_trade_executes_buy_and_sell_on_symbol_news(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    def _yahoo(closes: list[float]) -> bytes:
+        return json.dumps(
+            {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"regularMarketPrice": closes[-1]},
+                            "indicators": {"quote": [{"close": closes}]},
+                        }
+                    ]
+                }
+            }
+        ).encode("utf-8")
+
+    def _rss(titles: list[str]) -> bytes:
+        items = "".join(
+            f"<item><title>{t}</title><source>매일경제</source>"
+            "<pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>"
+            for t in titles
+        )
+        return f"<rss><channel>{items}</channel></rss>".encode()
+
+    def news_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "finance.yahoo.com" in url:
+            if "%5EVIX" in url:
+                return httpx.Response(200, content=_yahoo([16.0, 15.0]))
+            return httpx.Response(200, content=_yahoo([1000.0, 1015.0]))
+        if "ceid=KR:ko" in url:
+            if "SK%ED%95%98%EC%9D%B4%EB%8B%89%EC%8A%A4" in url:
+                return httpx.Response(
+                    200, content=_rss(["SK하이닉스 공장 철회 및 수출규제 우려 급락"])
+                )
+            if "%EC%82%BC%EC%84%B1%EC%A0%84%EC%9E%90" in url:
+                return httpx.Response(
+                    200, content=_rss(["삼성전자 어닝서프라이즈 HBM 대규모 수주"])
+                )
+            return httpx.Response(200, content=_rss(["코스피 보합권 등락"]))
+        return httpx.Response(
+            200, content=_rss(["Wall Street Rises on Steady Tech Demand Optimism"])
+        )
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Hold SK Hynix so bearish news triggers ORDER_SELL
+    await broker.place_order(
+        OrderRequest(symbol="000660", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=5)
+    )
+    # Ensure Samsung Electronics is above SMA20 so regime filter allows news BUY
+    sec_list = broker._candles["005930"]
+    base_px = sec_list[-2].close
+    for i in range(-25, 0):
+        sec_list[i] = sec_list[i].model_copy(
+            update={"close": base_px * (1.0 + (i + 25) * 0.002), "open": base_px}
+        )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(
+        update={"price": sec_list[-1].close}
+    )
+
+    intel_client = httpx.AsyncClient(transport=httpx.MockTransport(news_handler))
+    intel_svc = GlobalMarketIntelService(http_client=intel_client, enabled=True)
+    mgr = MockExperimentManager(
+        _mock_settings(), base_dir=tmp_path, broker=broker, intel_service=intel_svc
+    )
+    try:
+        res = await mgr.run_trade_session(
+            now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST)
+        )
+    finally:
+        await intel_client.aclose()
+
+    sec_act = next(a for a in res["actions"] if a["symbol"] == "005930")
+    assert sec_act["action"] == "ORDER_BUY"
+    hynix_act = next(a for a in res["actions"] if a["symbol"] == "000660")
+    assert hynix_act["action"] == "ORDER_SELL"
 
 
 def test_experiment_status_endpoint() -> None:

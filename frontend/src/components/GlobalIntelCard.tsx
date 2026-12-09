@@ -7,6 +7,7 @@ import type { GlobalIntelSnapshot } from "@/lib/types";
 
 interface GlobalIntelCardProps {
   intel: GlobalIntelSnapshot | null;
+  onSelectSymbol?: (symbol: string) => void;
 }
 
 const REGIME_STYLES: Record<
@@ -42,7 +43,7 @@ function sentimentBadge(score: number): { text: string; cls: string } {
   return { text: "중립", cls: "bg-slate-800 text-slate-400" };
 }
 
-export function GlobalIntelCard({ intel }: GlobalIntelCardProps) {
+export function GlobalIntelCard({ intel, onSelectSymbol }: GlobalIntelCardProps) {
   if (!intel) {
     return (
       <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs text-slate-400">
@@ -52,17 +53,20 @@ export function GlobalIntelCard({ intel }: GlobalIntelCardProps) {
   }
 
   const regimeMeta = REGIME_STYLES[intel.regime];
+  const symbolNewsItems = Object.values(intel.symbol_news ?? {}).filter(
+    (item) => item.headline_count > 0
+  );
 
   return (
     <section
-      aria-label="글로벌 매크로 해외 뉴스 리스크 필터"
+      aria-label="글로벌 매크로 최신 뉴스 감성"
       className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Globe2 className="h-4 w-4 text-indigo-400" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-slate-100">
-            글로벌 매크로 · 해외 뉴스 리스크 필터
+            글로벌 매크로 · 최신 뉴스 감성 (뉴스 주도 엔진)
           </h2>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -113,6 +117,34 @@ export function GlobalIntelCard({ intel }: GlobalIntelCardProps) {
               {reason}
             </span>
           ))}
+        </div>
+      )}
+
+      {symbolNewsItems.length > 0 && (
+        <div className="mb-3 border-t border-slate-800/80 pt-2.5">
+          <p className="mb-1.5 text-[11px] font-medium text-slate-400">
+            종목별 최신 뉴스 감성 (한국어 + 외신 · 클릭 시 차트 전환)
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {symbolNewsItems.map((item) => {
+              const badge = sentimentBadge(item.sentiment_score);
+              const scoreText = `${item.sentiment_score >= 0 ? "+" : ""}${item.sentiment_score.toFixed(2)}`;
+              return (
+                <button
+                  key={item.symbol}
+                  type="button"
+                  title={item.top_headline || item.name}
+                  onClick={() => onSelectSymbol?.(item.symbol)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px] text-slate-200 transition hover:border-slate-600 hover:bg-slate-900"
+                >
+                  <span className="font-semibold">{item.name}</span>
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                    {badge.text} {scoreText}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

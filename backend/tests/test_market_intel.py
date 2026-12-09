@@ -11,13 +11,19 @@ from app.broker.paper_broker import PaperBroker
 from app.config import Settings
 from app.experiment.manager import MockExperimentManager
 from app.main import create_app
-from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow, MacroIndicator
+from app.market_intel.models import (
+    GlobalIntelSnapshot,
+    InvestorFlow,
+    MacroIndicator,
+    SymbolNewsSummary,
+)
 from app.market_intel.service import (
     GlobalMarketIntelService,
     evaluate_symbol_intel,
     score_headline,
 )
 from app.models.schemas import Candle, OrderRequest, OrderSide, OrderType
+from app.strategies.news_catalyst import NewsCatalystStrategy
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -64,6 +70,21 @@ def test_headline_sentiment_scoring_handles_catalysts_and_contrast() -> None:
         "Wall Street Rises and Recovers Losses Despite Fed Rate Hike"
     )
     assert mixed_score > 0.0
+
+    # Korean catalyst headlines & negation guard
+    hynix_bear, hynix_kw = score_headline(
+        "SK하이닉스 20조 자사주 매입 종료 임박·수출규제 우려"
+    )
+    assert hynix_bear <= -0.5
+    assert "자사주 매입" not in hynix_kw
+    assert "수출규제" in hynix_kw
+
+    sec_bull, sec_kw = score_headline("삼성전자 어닝서프라이즈·HBM 수주 확대 기대")
+    assert sec_bull >= 0.7
+    assert "어닝서프라이즈" in sec_kw
+
+    ko_contrast, _ = score_headline("코스피 관세 우려에도 반등 상승 마감")
+    assert ko_contrast > 0.0
 
 
 async def test_global_intel_service_regimes_and_graceful_fallback() -> None:
@@ -113,6 +134,8 @@ async def test_global_intel_service_regimes_and_graceful_fallback() -> None:
     assert snap_on.regime == "RISK_ON"
     assert snap_on.buy_size_multiplier == 1.15
     assert snap_on.tighten_stops is False
+    assert len(snap_on.symbol_news) == 8
+    assert snap_on.symbol_news["000660"].bias == "BULLISH"
 
     # 3) Network outage falls back gracefully without raising
     def err_handler(_: httpx.Request) -> httpx.Response:
@@ -305,3 +328,108 @@ def test_market_intel_api_endpoint() -> None:
         body = resp.json()
         assert body["regime"] == "NEUTRAL"
         assert body["buy_size_multiplier"] == 1.0
+
+
+def test_news_catalyst_strategy_and_symbol_news_defensive_exit() -> None:
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    candles = broker._candles["000660"][-40:]
+    import pandas as pd
+
+    df = pd.DataFrame([c.model_dump() for c in candles])
+    strat = NewsCatalystStrategy()
+
+    # Neutral fallback when external intel is degraded
+    degraded_intel = GlobalIntelSnapshot(fetched_at="2026-12-10T00:00:00Z", degraded=True)
+    sig_deg, _, detail_deg = strat.evaluate_live_signal(df, degraded_intel, "000660")
+    assert sig_deg in {-1, 0, 1}
+    assert "기본 추세" in detail_deg
+
+    # Bullish symbol news + foreign/inst inflow -> BUY (1)
+    bull_intel = GlobalIntelSnapshot(
+        fetched_at="2026-12-10T00:00:00Z",
+        macro_indicators=[
+            MacroIndicator(
+                symbol="^SOX", name="SOX 반도체", price=9500.0, change_1d_pct=2.1, change_5d_pct=3.5
+            )
+        ],
+        macro_score=0.45,
+        news_score=0.4,
+        sector_scores={"semiconductor": 0.45},
+        symbol_news={
+            "005930": SymbolNewsSummary(
+                symbol="005930",
+                name="삼성전자",
+                sentiment_score=0.75,
+                headline_count=3,
+                bias="BULLISH",
+                top_headline="삼성전자 어닝서프라이즈·HBM 수주 확대",
+                top_source="뉴스",
+            )
+        },
+        combined_score=0.43,
+        regime="RISK_ON",
+        buy_size_multiplier=1.15,
+    )
+    inflow = InvestorFlow(
+        symbol="005930",
+        date="2026-12-10",
+        foreign_net_1d=120000.0,
+        institution_net_1d=80000.0,
+        foreign_net_3d=250000.0,
+        institution_net_3d=140000.0,
+        flow_score=0.8,
+        summary="외인·기관 순매수",
+    )
+    sig_buy, score_buy, _ = strat.evaluate_live_signal(df, bull_intel, "005930", flow=inflow)
+    assert sig_buy == 1
+    assert score_buy >= 0.22
+
+    # Severe bearish symbol news -> SELL (-1) + blocks buy + triggers defensive exit when losing
+    bear_intel = GlobalIntelSnapshot(
+        fetched_at="2026-12-10T00:00:00Z",
+        macro_indicators=[
+            MacroIndicator(
+                symbol="^SOX",
+                name="SOX 반도체",
+                price=9000.0,
+                change_1d_pct=-1.2,
+                change_5d_pct=-2.0,
+            )
+        ],
+        macro_score=-0.1,
+        news_score=-0.2,
+        sector_scores={"semiconductor": -0.25},
+        symbol_news={
+            "000660": SymbolNewsSummary(
+                symbol="000660",
+                name="SK하이닉스",
+                sentiment_score=-0.75,
+                headline_count=4,
+                bias="BEARISH",
+                top_headline="SK하이닉스 공장 철회 및 수출규제 우려",
+                top_source="뉴스",
+            )
+        },
+        combined_score=-0.15,
+        regime="CAUTION",
+        buy_size_multiplier=0.5,
+        tighten_stops=True,
+    )
+    outflow = InvestorFlow(
+        symbol="000660",
+        date="2026-12-10",
+        foreign_net_1d=-90000.0,
+        institution_net_1d=-40000.0,
+        foreign_net_3d=-220000.0,
+        institution_net_3d=-110000.0,
+        flow_score=-0.8,
+        summary="동반 순매도",
+    )
+    sig_sell, score_sell, _ = strat.evaluate_live_signal(df, bear_intel, "000660", flow=outflow)
+    assert sig_sell == -1
+    assert score_sell <= -0.22
+
+    dec = evaluate_symbol_intel(bear_intel, "000660", flow=outflow, held_return_pct=-1.3)
+    assert dec.allow_buy is False
+    assert dec.force_defensive_exit is True
+    assert dec.symbol_news_score == -0.75

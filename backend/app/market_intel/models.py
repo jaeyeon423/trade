@@ -17,6 +17,28 @@ SYMBOL_SECTOR_MAP: dict[str, str] = {
     "068270": "bio",
 }
 
+SYMBOL_NAME_MAP: dict[str, str] = {
+    "005930": "삼성전자",
+    "000660": "SK하이닉스",
+    "035420": "NAVER",
+    "035720": "카카오",
+    "005380": "현대차",
+    "000270": "기아",
+    "105560": "KB금융",
+    "068270": "셀트리온",
+}
+
+
+class SymbolNewsSummary(BaseModel):
+    symbol: str
+    name: str
+    sentiment_score: float = 0.0
+    headline_count: int = 0
+    bias: Literal["BULLISH", "NEUTRAL", "BEARISH"] = "NEUTRAL"
+    top_headline: str = ""
+    top_source: str = ""
+    catalysts: list[str] = Field(default_factory=list)
+
 
 class MacroIndicator(BaseModel):
     symbol: str
@@ -54,6 +76,7 @@ class GlobalIntelSnapshot(BaseModel):
     macro_score: float = 0.0
     news_score: float = 0.0
     sector_scores: dict[str, float] = Field(default_factory=dict)
+    symbol_news: dict[str, SymbolNewsSummary] = Field(default_factory=dict)
     combined_score: float = 0.0
     regime: Literal["RISK_OFF", "CAUTION", "NEUTRAL", "RISK_ON"] = "NEUTRAL"
     buy_size_multiplier: float = 1.0
@@ -70,3 +93,4 @@ class SymbolIntelDecision(BaseModel):
     stop_multiplier: float
     force_defensive_exit: bool
     reason: str
+    symbol_news_score: float = 0.0

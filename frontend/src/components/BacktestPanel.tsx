@@ -65,7 +65,7 @@ export function BacktestPanel({
 }: BacktestPanelProps) {
   const [symbol, setSymbol] = useState(defaultSymbol);
   const [strategy, setStrategy] = useState<StrategyName>("volatility_breakout");
-  const [days, setDays] = useState("240");
+  const [days, setDays] = useState("120");
   const [initialCapital, setInitialCapital] = useState("10000000");
   const [shortWindow, setShortWindow] = useState("5");
   const [longWindow, setLongWindow] = useState("20");
@@ -353,6 +353,7 @@ export function BacktestPanel({
               onChange={(e) => setStrategy(e.target.value as StrategyName)}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
             >
+              <option value="news_catalyst">최신 뉴스·수급 주도형 (단기 20일 베이스라인)</option>
               <option value="volatility_breakout">변동성 돌파 + 노이즈 필터 (추천)</option>
               <option value="dual_momentum">듀얼 모멘텀 + 추세 필터 (방어형)</option>
               <option value="sma_crossover">SMA 골든/데드 크로스</option>
@@ -392,7 +393,11 @@ export function BacktestPanel({
             />
           </div>
 
-          {strategy === "volatility_breakout" ? (
+          {strategy === "news_catalyst" ? (
+            <div className="flex items-center rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-indigo-200">
+              실전은 최신 뉴스·수급 85% + 단기 20일 추세 15% (백테스트는 단기 추세 베이스라인만 시뮬레이션)
+            </div>
+          ) : strategy === "volatility_breakout" ? (
             <div className="grid grid-cols-2 gap-1.5">
               <div>
                 <label htmlFor="bt-k" className="block text-[11px] text-slate-400">

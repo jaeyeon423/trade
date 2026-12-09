@@ -27,7 +27,7 @@ class ExperimentConfig(BaseModel):
     start_date: str
     end_date: str
     symbols: list[str] = Field(default_factory=lambda: [code for code, _ in KOSPI8_SYMBOLS])
-    strategy: StrategyName = StrategyName.VOLATILITY_BREAKOUT
+    strategy: StrategyName = StrategyName.NEWS_CATALYST
     short_window: int = Field(default=5, ge=2, le=100)
     long_window: int = Field(default=20, ge=3, le=250)
     rsi_period: int = Field(default=14, ge=2, le=100)
@@ -36,7 +36,14 @@ class ExperimentConfig(BaseModel):
     breakout_k: float = Field(default=0.5, ge=0.1, le=1.5)
     use_noise_filter: bool = True
     momentum_window: int = Field(default=60, ge=10, le=250)
-    trend_ma_window: int = Field(default=60, ge=5, le=250)
+    trend_ma_window: int = Field(default=20, ge=5, le=250)
+    learning_window_days: int = Field(default=60, ge=30, le=240)
+    news_buy_threshold: float = Field(default=0.22, ge=0.05, le=0.60)
+    news_sell_threshold: float = Field(default=-0.22, ge=-0.60, le=-0.05)
+    news_weight: float = Field(default=0.40, ge=0.15, le=0.70)
+    flow_weight: float = Field(default=0.25, ge=0.0, le=0.50)
+    global_weight: float = Field(default=0.20, ge=0.05, le=0.50)
+    price_weight: float = Field(default=0.15, ge=0.05, le=0.50)
     use_regime_filter: bool = True
     use_global_intel: bool = True
     use_investor_flow: bool = True
