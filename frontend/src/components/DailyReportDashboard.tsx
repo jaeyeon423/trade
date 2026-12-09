@@ -12,7 +12,11 @@ import {
 } from "lucide-react";
 
 import { formatKRW, formatSignedKRW, formatSignedPct, krxColorClass } from "@/lib/format";
-import type { ExperimentReportResponse, PublishedReportSnapshot } from "@/lib/types";
+import type {
+  ExperimentReportResponse,
+  PreMarketStrategyPlan,
+  PublishedReportSnapshot,
+} from "@/lib/types";
 
 interface DailyReportDashboardProps {
   report: ExperimentReportResponse | null;
@@ -75,6 +79,34 @@ function newsBiasBadge(bias: string, score: number): { label: string; cls: strin
   if (bias === "BULLISH") return { label: `호재 ${txt}`, cls: "bg-red-500/15 text-red-300" };
   if (bias === "BEARISH") return { label: `악재 ${txt}`, cls: "bg-blue-500/15 text-blue-300" };
   return { label: `중립 ${txt}`, cls: "bg-slate-800 text-slate-300" };
+}
+
+function phaseBadge(
+  phase?: PublishedReportSnapshot["report_phase"]
+): { label: string; cls: string } {
+  if (phase === "premarket") {
+    return {
+      label: "장 시작 전 전략 브리핑",
+      cls: "border-indigo-500/40 bg-indigo-500/15 text-indigo-200",
+    };
+  }
+  if (phase === "intraday_trade") {
+    return {
+      label: "장중 자동매매 반영",
+      cls: "border-amber-500/40 bg-amber-500/15 text-amber-200",
+    };
+  }
+  return {
+    label: "장 마감 최종 보고서",
+    cls: "border-slate-700 bg-slate-800 text-slate-200",
+  };
+}
+
+function stanceBadgeStyle(stance: PreMarketStrategyPlan["market_stance"]): string {
+  if (stance === "DEFENSIVE_HOLD") return "border-red-500/40 bg-red-500/15 text-red-300";
+  if (stance === "AGGRESSIVE") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  if (stance === "SELECTIVE_BUY") return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+  return "border-slate-600 bg-slate-800 text-slate-200";
 }
 
 function EquityProgressChart({ snapshot }: { snapshot: PublishedReportSnapshot }) {
@@ -181,6 +213,13 @@ export function DailyReportDashboard({
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300">
                 Day {report.day_number}/{report.total_days}
               </span>
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${phaseBadge(
+                  report.report_phase
+                ).cls}`}
+              >
+                {phaseBadge(report.report_phase).label}
+              </span>
               <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 text-[11px] text-slate-300">
                 <ShieldCheck className="h-3 w-3 text-emerald-400" aria-hidden="true" />
                 {account.account_label}
@@ -268,6 +307,125 @@ export function DailyReportDashboard({
       </section>
 
       {/* Strategy + Autonomous Tuning Cards */}
+      {report.premarket_plan && (
+        <section
+          aria-label="오늘의 장전 투자 전략 브리핑"
+          className="rounded-xl border border-indigo-500/30 bg-slate-900/80 p-4"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                오늘의 투자 전략 브리핑 (장 시작 전 뉴스·매크로·수급 종합)
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-300">
+                {report.premarket_plan.headline_summary}
+              </p>
+            </div>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${stanceBadgeStyle(
+                report.premarket_plan.market_stance
+              )}`}
+            >
+              {report.premarket_plan.stance_label}
+            </span>
+          </div>
+
+          {report.premarket_plan.key_macro_drivers.length > 0 && (
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {report.premarket_plan.key_macro_drivers.map((drv) => (
+                <span
+                  key={drv}
+                  className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 text-[11px] text-slate-300"
+                >
+                  {drv}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-lg border border-red-500/30 bg-slate-950/60 p-3">
+              <p className="mb-2 text-xs font-semibold text-red-300">
+                매수 후보 ({report.premarket_plan.buy_candidates.length})
+              </p>
+              {report.premarket_plan.buy_candidates.length === 0 ? (
+                <p className="text-[11px] text-slate-500">조건을 충족한 매수 후보가 없습니다.</p>
+              ) : (
+                <ul className="space-y-2 text-xs">
+                  {report.premarket_plan.buy_candidates.map((item) => (
+                    <li key={item.symbol} className="rounded border border-slate-800/80 bg-slate-900/70 p-2">
+                      <div className="flex items-center justify-between font-semibold text-slate-100">
+                        <span>{item.name} ({item.symbol})</span>
+                        <span className="text-red-300">
+                          {item.composite_score >= 0 ? "+" : ""}{item.composite_score.toFixed(2)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-300">
+                        현재 {formatKRW(item.current_price)} · 손절 예상 {formatKRW(item.atr_stop_price)}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-slate-400">{item.rationale}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <p className="mb-2 text-xs font-semibold text-slate-300">
+                중립 관망 ({report.premarket_plan.watch_list.length})
+              </p>
+              {report.premarket_plan.watch_list.length === 0 ? (
+                <p className="text-[11px] text-slate-500">관망 종목이 없습니다.</p>
+              ) : (
+                <ul className="space-y-2 text-xs">
+                  {report.premarket_plan.watch_list.map((item) => (
+                    <li key={item.symbol} className="rounded border border-slate-800/80 bg-slate-900/70 p-2">
+                      <div className="flex items-center justify-between font-semibold text-slate-100">
+                        <span>{item.name} ({item.symbol})</span>
+                        <span className="text-slate-300">
+                          {item.composite_score >= 0 ? "+" : ""}{item.composite_score.toFixed(2)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">{item.rationale}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-blue-500/30 bg-slate-950/60 p-3">
+              <p className="mb-2 text-xs font-semibold text-blue-300">
+                매수 보류 / 주의 ({report.premarket_plan.avoid_or_sell_list.length})
+              </p>
+              {report.premarket_plan.avoid_or_sell_list.length === 0 ? (
+                <p className="text-[11px] text-slate-500">경계 대상 종목이 없습니다.</p>
+              ) : (
+                <ul className="space-y-2 text-xs">
+                  {report.premarket_plan.avoid_or_sell_list.map((item) => (
+                    <li key={item.symbol} className="rounded border border-slate-800/80 bg-slate-900/70 p-2">
+                      <div className="flex items-center justify-between font-semibold text-slate-100">
+                        <span>{item.name} ({item.symbol})</span>
+                        <span className="text-blue-300">
+                          {item.composite_score >= 0 ? "+" : ""}{item.composite_score.toFixed(2)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">{item.rationale}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          {report.premarket_plan.execution_rules.length > 0 && (
+            <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-300">
+              <span className="mr-2 font-semibold text-indigo-300">오늘의 실행 가드레일:</span>
+              {report.premarket_plan.execution_rules.join(" · ")}
+            </div>
+          )}
+        </section>
+      )}
+
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="mb-3 flex items-center justify-between">
@@ -554,7 +712,7 @@ export function DailyReportDashboard({
                 </>
               ) : (
                 <>
-                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> 일일 보고서 원문 보기
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> 일일 보고서 원문 보기 (장전 1차 · 장후 2차 자동 갱신)
                 </>
               )}
             </button>

@@ -95,12 +95,44 @@ class TradeActionLog(BaseModel):
     detail: str = ""
 
 
+class PreMarketStockPlan(BaseModel):
+    symbol: str
+    name: str
+    current_price: float
+    category: Literal["BUY_CANDIDATE", "WATCH", "AVOID_OR_SELL"]
+    composite_score: float
+    news_score: float
+    flow_score: float | None = None
+    atr_stop_price: float = 0.0
+    rationale: str
+    top_headline: str = ""
+
+
+class PreMarketStrategyPlan(BaseModel):
+    date: str
+    generated_at: str = Field(default_factory=utc_now_iso)
+    market_stance: Literal[
+        "AGGRESSIVE",
+        "SELECTIVE_BUY",
+        "CAUTIOUS_WATCH",
+        "DEFENSIVE_HOLD",
+    ]
+    stance_label: str
+    headline_summary: str
+    key_macro_drivers: list[str] = Field(default_factory=list)
+    buy_candidates: list[PreMarketStockPlan] = Field(default_factory=list)
+    watch_list: list[PreMarketStockPlan] = Field(default_factory=list)
+    avoid_or_sell_list: list[PreMarketStockPlan] = Field(default_factory=list)
+    execution_rules: list[str] = Field(default_factory=list)
+
+
 class ExperimentState(BaseModel):
     initial_equity: float = 0.0
     peak_equity: float = 0.0
     benchmark_base_prices: dict[str, float] = Field(default_factory=dict)
     position_peaks: dict[str, float] = Field(default_factory=dict)
     last_strategy_switch_date: str | None = None
+    latest_premarket_plan: PreMarketStrategyPlan | None = None
     executed_order_keys: list[str] = Field(default_factory=list)
     daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
     trade_logs: list[TradeActionLog] = Field(default_factory=list)
@@ -164,7 +196,11 @@ class PublishedReportSnapshot(BaseModel):
     total_days: int = 30
     start_date: str
     end_date: str
-    last_session_type: Literal["trade", "review", "publish"] = "review"
+    last_session_type: Literal["premarket", "trade", "review", "publish"] = "review"
+    report_phase: Literal["premarket", "intraday_trade", "postmarket_review"] = (
+        "postmarket_review"
+    )
+    premarket_plan: PreMarketStrategyPlan | None = None
     account: ReportAccountOverview
     strategy: ReportStrategySummary
     global_intel: GlobalIntelSnapshot

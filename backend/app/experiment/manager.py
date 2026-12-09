@@ -25,6 +25,8 @@ from app.experiment.models import (
     DailySnapshot,
     ExperimentConfig,
     ExperimentState,
+    PreMarketStockPlan,
+    PreMarketStrategyPlan,
     PublishedReportSnapshot,
     ReportAccountOverview,
     ReportStrategySummary,
@@ -1286,6 +1288,12 @@ class MockExperimentManager:
             self.save_config(config)
             self.save_state(state)
 
+            premarket_plan_for_today = (
+                state.latest_premarket_plan
+                if state.latest_premarket_plan is not None
+                and state.latest_premarket_plan.date == today
+                else None
+            )
             report_path = self.reports_dir / f"{today}.md"
             report_md = self._render_daily_report(
                 config=config,
@@ -1298,6 +1306,7 @@ class MockExperimentManager:
                 tuning=tuning,
                 intel=intel,
                 flows=flows,
+                premarket_plan=premarket_plan_for_today,
             )
             _atomic_write_text(report_path, report_md)
             self._upsert_changelog(snapshot, tuning)
@@ -1367,10 +1376,11 @@ class MockExperimentManager:
         tuning: TuningRecord,
         intel: GlobalIntelSnapshot | None = None,
         flows: dict[str, InvestorFlow] | None = None,
+        premarket_plan: PreMarketStrategyPlan | None = None,
     ) -> str:
         lines: list[str] = [
             (
-                f"# 키움 모의투자 일일 검증·개선 보고서 "
+                f"# 키움 모의투자 일일 전략·운용 보고서 "
                 f"({snapshot.date}, Day {snapshot.day_number}/30)"
             ),
             "",
@@ -1390,6 +1400,36 @@ class MockExperimentManager:
             ),
             "",
         ]
+        if premarket_plan is not None:
+            buys_str = (
+                ", ".join(
+                    f"{item.name}({item.composite_score:+.2f})"
+                    for item in premarket_plan.buy_candidates
+                )
+                or "없음"
+            )
+            avoids_str = (
+                ", ".join(
+                    f"{item.name}({item.composite_score:+.2f})"
+                    for item in premarket_plan.avoid_or_sell_list
+                )
+                or "없음"
+            )
+            lines.extend(
+                [
+                    "## [1부 · 장 시작 전] 오늘의 투자 전략 브리핑 요약",
+                    (
+                        f"- **시장 스탠스**: `{premarket_plan.stance_label}` "
+                        f"(`{premarket_plan.market_stance}`)"
+                    ),
+                    f"- **핵심 전략**: {premarket_plan.headline_summary}",
+                    f"- **장전 매수 후보**: {buys_str}",
+                    f"- **장전 매수보류·주의**: {avoids_str}",
+                    "",
+                    "## [2부 · 장 마감 후] 체결 결과 · 검증 · 자율 개선",
+                    "",
+                ]
+            )
         if intel is not None:
             lines.extend(
                 [
@@ -1606,7 +1646,7 @@ class MockExperimentManager:
         self,
         *,
         today: str,
-        session_type: Literal["trade", "review", "publish"],
+        session_type: Literal["premarket", "trade", "review", "publish"],
         config: ExperimentConfig,
         state: ExperimentState,
         account: AccountSummary,
@@ -1617,6 +1657,7 @@ class MockExperimentManager:
         today_actions: list[TradeActionLog],
         snapshot: DailySnapshot | None = None,
         report_markdown: str | None = None,
+        premarket_plan: PreMarketStrategyPlan | None = None,
     ) -> PublishedReportSnapshot:
         if snapshot is not None:
             daily_ret = snapshot.daily_return_pct
@@ -1711,6 +1752,27 @@ class MockExperimentManager:
             else:
                 md_text = ""
 
+        resolved_plan = premarket_plan
+        if resolved_plan is None and state.latest_premarket_plan is not None:
+            if state.latest_premarket_plan.date == today:
+                resolved_plan = state.latest_premarket_plan
+
+        if session_type == "premarket":
+            report_phase: Literal["premarket", "intraday_trade", "postmarket_review"] = (
+                "premarket"
+            )
+        elif session_type == "trade":
+            report_phase = "intraday_trade"
+        elif (
+            session_type == "publish"
+            and snapshot is None
+            and not today_actions
+            and resolved_plan is not None
+        ):
+            report_phase = "premarket"
+        else:
+            report_phase = "postmarket_review"
+
         return PublishedReportSnapshot(
             available=True,
             source="local_disk",
@@ -1722,6 +1784,8 @@ class MockExperimentManager:
             start_date=config.start_date,
             end_date=config.end_date,
             last_session_type=session_type,
+            report_phase=report_phase,
+            premarket_plan=resolved_plan,
             account=account_overview,
             strategy=strategy_summary,
             global_intel=intel,
@@ -1733,6 +1797,384 @@ class MockExperimentManager:
             available_dates=available_dates,
             report_markdown=md_text,
         )
+
+    @staticmethod
+    def _stop_multiplier_for_intel(intel: GlobalIntelSnapshot) -> float:
+        if intel.regime == "RISK_OFF":
+            return 0.75
+        if intel.tighten_stops:
+            return 0.85
+        return 1.0
+
+    def _build_premarket_plan(
+        self,
+        *,
+        today: str,
+        config: ExperimentConfig,
+        intel: GlobalIntelSnapshot,
+        frames: dict[str, pd.DataFrame],
+        flows: dict[str, InvestorFlow],
+        ref_prices: dict[str, float],
+        evaluations: list[SymbolEvaluationSummary],
+    ) -> PreMarketStrategyPlan:
+        stop_mult = self._stop_multiplier_for_intel(intel)
+        eff_sl_mult = config.stop_loss_atr_mult * stop_mult
+
+        buy_candidates: list[PreMarketStockPlan] = []
+        watch_list: list[PreMarketStockPlan] = []
+        avoid_or_sell_list: list[PreMarketStockPlan] = []
+
+        for ev in evaluations:
+            sym = ev.symbol
+            df = frames.get(sym)
+            flow = flows.get(sym)
+            decision = (
+                evaluate_symbol_intel(intel, sym, flow=flow)
+                if config.use_global_intel
+                else None
+            )
+            atr_val = ev.price * 0.02
+            if df is not None and len(df) >= 5:
+                atr_s = compute_atr(df, 14)
+                if pd.notna(atr_s.iloc[-1]) and float(atr_s.iloc[-1]) > 0:
+                    atr_val = float(atr_s.iloc[-1])
+            stop_px = round(max(0.0, ev.price - eff_sl_mult * atr_val), 0)
+
+            is_avoid = (
+                (decision is not None and not decision.allow_buy)
+                or ev.signal == -1
+                or ev.composite_score <= config.news_sell_threshold
+                or ev.symbol_news_score <= -0.30
+            )
+            is_buy = (
+                (decision is None or decision.allow_buy)
+                and (
+                    ev.signal == 1
+                    or ev.composite_score >= max(0.15, config.news_buy_threshold - 0.05)
+                )
+            )
+
+            parts = [f"뉴스 {ev.symbol_news_score:+.2f}"]
+            if ev.flow_summary:
+                parts.append(ev.flow_summary)
+            if decision is not None and not decision.allow_buy:
+                parts.append(decision.reason)
+            elif ev.detail:
+                parts.append(ev.detail)
+            rationale = " | ".join(parts)
+
+            if is_avoid:
+                stock_plan = PreMarketStockPlan(
+                    symbol=sym,
+                    name=ev.name,
+                    current_price=ev.price,
+                    category="AVOID_OR_SELL",
+                    composite_score=ev.composite_score,
+                    news_score=ev.symbol_news_score,
+                    flow_score=ev.flow_score,
+                    atr_stop_price=stop_px,
+                    rationale=rationale,
+                    top_headline=ev.top_headline,
+                )
+                avoid_or_sell_list.append(stock_plan)
+            elif is_buy:
+                stock_plan = PreMarketStockPlan(
+                    symbol=sym,
+                    name=ev.name,
+                    current_price=ev.price,
+                    category="BUY_CANDIDATE",
+                    composite_score=ev.composite_score,
+                    news_score=ev.symbol_news_score,
+                    flow_score=ev.flow_score,
+                    atr_stop_price=stop_px,
+                    rationale=rationale,
+                    top_headline=ev.top_headline,
+                )
+                buy_candidates.append(stock_plan)
+            else:
+                stock_plan = PreMarketStockPlan(
+                    symbol=sym,
+                    name=ev.name,
+                    current_price=ev.price,
+                    category="WATCH",
+                    composite_score=ev.composite_score,
+                    news_score=ev.symbol_news_score,
+                    flow_score=ev.flow_score,
+                    atr_stop_price=stop_px,
+                    rationale=rationale,
+                    top_headline=ev.top_headline,
+                )
+                watch_list.append(stock_plan)
+
+        buy_candidates.sort(key=lambda s: s.composite_score, reverse=True)
+        watch_list.sort(key=lambda s: s.composite_score, reverse=True)
+        avoid_or_sell_list.sort(key=lambda s: s.composite_score)
+
+        if intel.regime == "RISK_OFF":
+            stance: Literal[
+                "AGGRESSIVE",
+                "SELECTIVE_BUY",
+                "CAUTIOUS_WATCH",
+                "DEFENSIVE_HOLD",
+            ] = "DEFENSIVE_HOLD"
+            stance_label = "매수 중단 · 현금 방어 (RISK_OFF)"
+        elif intel.regime == "RISK_ON" and len(buy_candidates) >= 2:
+            stance = "AGGRESSIVE"
+            stance_label = "우호적 매수 확대 (RISK_ON)"
+        elif buy_candidates and intel.regime == "CAUTION":
+            stance = "SELECTIVE_BUY"
+            stance_label = "경계 속 선별 매수"
+        elif buy_candidates:
+            stance = "SELECTIVE_BUY"
+            stance_label = "중립 선별 매수"
+        else:
+            stance = "CAUTIOUS_WATCH"
+            stance_label = "보수적 관망 · 현금 유지"
+
+        macro_map = {m.symbol: m for m in intel.macro_indicators}
+        sox_txt = (
+            f"SOX {macro_map['^SOX'].change_1d_pct:+.2f}%"
+            if "^SOX" in macro_map
+            else "SOX 데이터 대기"
+        )
+        vix_txt = (
+            f"VIX {macro_map['^VIX'].price:.1f}"
+            if "^VIX" in macro_map
+            else "VIX 데이터 대기"
+        )
+        buy_names = ", ".join(b.name for b in buy_candidates[:3]) or "없음"
+        avoid_names = ", ".join(a.name for a in avoid_or_sell_list[:3]) or "없음"
+        headline_summary = (
+            f"글로벌 매크로 {intel.regime} ({sox_txt}, {vix_txt}) 국면에서 "
+            f"매수 후보 {len(buy_candidates)}종목({buy_names}) 선별 · "
+            f"매수 보류/주의 {len(avoid_or_sell_list)}종목({avoid_names})."
+        )
+
+        key_drivers: list[str] = []
+        if intel.macro_indicators:
+            key_drivers.append(
+                " | ".join(
+                    f"{m.name} {m.price:,.2f} ({m.change_1d_pct:+.2f}%)"
+                    for m in intel.macro_indicators
+                )
+            )
+        if intel.risk_off_reasons:
+            key_drivers.append(f"경계 요인: {', '.join(intel.risk_off_reasons)}")
+        for h in intel.headlines[:2]:
+            key_drivers.append(f"[{h.sentiment_score:+.2f}] {h.title} ({h.source})")
+
+        eff_ts = round(config.trailing_stop_atr_mult * stop_mult, 2)
+        execution_rules = [
+            (
+                f"전략 가중치: 종목뉴스 {int(config.news_weight * 100)}% + "
+                f"수급 {int(config.flow_weight * 100)}% + "
+                f"매크로 {int(config.global_weight * 100)}% + "
+                f"단기20일 {int(config.price_weight * 100)}%"
+            ),
+            (
+                f"매수 기준: 종합점수 >= {config.news_buy_threshold:+.2f} "
+                f"(매크로 비중 배수 {intel.buy_size_multiplier:.2f}x, "
+                f"종목당 최대 {config.per_symbol_max_weight_pct:.0f}%)"
+            ),
+            (
+                f"리스크 방어: ATR 손절 {round(eff_sl_mult, 2)}x / "
+                f"트레일링 {eff_ts}x (외국인·기관 동반 순매도·대형 악재 뉴스 시 매수 차단)"
+            ),
+            "실행 안전장치: KIWOOM_ENV=mock · LIVE_TRADING_ENABLED=false",
+        ]
+
+        return PreMarketStrategyPlan(
+            date=today,
+            generated_at=datetime.now(tz=UTC).isoformat(),
+            market_stance=stance,
+            stance_label=stance_label,
+            headline_summary=headline_summary,
+            key_macro_drivers=key_drivers,
+            buy_candidates=buy_candidates,
+            watch_list=watch_list,
+            avoid_or_sell_list=avoid_or_sell_list,
+            execution_rules=execution_rules,
+        )
+
+    @staticmethod
+    def _render_premarket_markdown(
+        *,
+        config: ExperimentConfig,
+        account: AccountSummary,
+        day_number: int,
+        intel: GlobalIntelSnapshot,
+        plan: PreMarketStrategyPlan,
+        evaluations: list[SymbolEvaluationSummary],
+    ) -> str:
+        lines: list[str] = [
+            f"# 키움 모의투자 일일 전략·운용 보고서 ({plan.date}, Day {day_number}/30)",
+            "",
+            "- **작성 시점**: `[1부 · 장 시작 전 전략 브리핑]` (09:20 자동매매 대기)",
+            "- **안전 모드**: `KIWOOM_ENV=mock` (실거래 차단)",
+            (
+                f"- **현재 모의계좌**: 총 평가자산 {account.total_equity:,.0f}원 "
+                f"(주문 가능 예수금 {account.cash:,.0f}원 · 보유 {len(account.positions)}종목)"
+            ),
+            f"- **시장 스탠스**: `{plan.stance_label}` (`{plan.market_stance}`)",
+            f"- **오늘의 핵심 전략**: {plan.headline_summary}",
+            "",
+            "## [1부 · 장 시작 전] 밤사이 매크로 · 해외·한국 뉴스 분석",
+            (
+                f"- **매크로 국면**: `{intel.regime}` | 종합 `{intel.combined_score:+.2f}` | "
+                f"매수 비중 배수 `{intel.buy_size_multiplier:.2f}x` | "
+                f"손절 강화 `{intel.tighten_stops}`"
+            ),
+        ]
+        for driver in plan.key_macro_drivers:
+            lines.append(f"- {driver}")
+
+        lines.extend(
+            [
+                "",
+                "## [1부 · 장 시작 전] 오늘의 종목별 대응 전략",
+                "| 구분 | 종목 | 현재가 | 뉴스 | 수급 | 종합 | 예상 ATR 손절 | 핵심 근거 |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        ordered = plan.buy_candidates + plan.watch_list + plan.avoid_or_sell_list
+        cat_kr = {
+            "BUY_CANDIDATE": "매수 후보",
+            "WATCH": "중립 관망",
+            "AVOID_OR_SELL": "주의/보류",
+        }
+        for item in ordered:
+            flow_txt = f"{item.flow_score:+.2f}" if item.flow_score is not None else "N/A"
+            clean_rat = item.rationale.replace("|", "/")
+            lines.append(
+                f"| {cat_kr[item.category]} | {item.name} ({item.symbol}) | "
+                f"{item.current_price:,.0f}원 | {item.news_score:+.2f} | "
+                f"{flow_txt} | {item.composite_score:+.2f} | "
+                f"{item.atr_stop_price:,.0f}원 | {clean_rat} |"
+            )
+
+        lines.extend(["", "## [1부 · 장 시작 전] 09:20 자동매매 실행 가드레일"])
+        for rule in plan.execution_rules:
+            lines.append(f"- {rule}")
+        if account.positions:
+            lines.extend(["", "## 현재 보유 포지션 점검"])
+            for pos in account.positions:
+                lines.append(
+                    f"- {pos.name}({pos.symbol}): {pos.quantity}주 @ {pos.avg_price:,.0f}원 "
+                    f"(현재 {pos.current_price:,.0f}원, {pos.return_pct:+.2f}%)"
+                )
+        if not ordered and evaluations:
+            lines.append("- 평가 가능한 종목 데이터가 없습니다.")
+        return "\n".join(lines) + "\n"
+
+    async def run_premarket_briefing(
+        self, *, now_kst: datetime | None = None
+    ) -> dict[str, Any]:
+        """Generate morning pre-market strategy MD (1st daily update) & publish to Blob."""
+        assert_mock_only(self.settings)
+        now = (now_kst or datetime.now(tz=KST)).astimezone(KST)
+        today = now.date().isoformat()
+        config = self.load_or_init_config(now)
+        state = self.load_state()
+        broker, should_close = self._create_broker()
+
+        try:
+            intel = (
+                await self.intel_service.get_snapshot(force_refresh=True)
+                if config.use_global_intel
+                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
+            )
+            account = await broker.get_account_summary()
+            if state.initial_equity <= 0 and account.total_equity > 0:
+                state.initial_equity = account.total_equity
+            if account.total_equity > state.peak_equity:
+                state.peak_equity = account.total_equity
+
+            frames: dict[str, pd.DataFrame] = {}
+            flows: dict[str, InvestorFlow] = {}
+            ref_prices: dict[str, float] = {}
+            for sym in config.symbols:
+                try:
+                    candles = await broker.get_daily_candles(sym, days=240)
+                except BrokerError:
+                    continue
+                if not candles:
+                    continue
+                frames[sym] = pd.DataFrame([c.model_dump() for c in candles])
+                state.benchmark_base_prices.setdefault(sym, float(candles[-1].close))
+                ref_prices[sym] = await self._resolve_ref_price(
+                    broker, sym, float(candles[-1].close)
+                )
+                if (
+                    config.use_global_intel
+                    and config.use_investor_flow
+                    and isinstance(broker, KiwoomRestClient)
+                ):
+                    flow = await broker.get_investor_flow(sym)
+                    if flow is not None:
+                        flows[sym] = flow
+
+            today_actions = [log for log in state.trade_logs if log.date == today]
+            evaluations = self._build_symbol_evaluations(
+                config=config,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+            )
+            plan = self._build_premarket_plan(
+                today=today,
+                config=config,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                evaluations=evaluations,
+            )
+            state.latest_premarket_plan = plan
+            self.save_state(state)
+
+            day_num = self._day_number(config, today)
+            premarket_md = self._render_premarket_markdown(
+                config=config,
+                account=account,
+                day_number=day_num,
+                intel=intel,
+                plan=plan,
+                evaluations=evaluations,
+            )
+            premarket_path = self.reports_dir / f"{today}-premarket.md"
+            daily_path = self.reports_dir / f"{today}.md"
+            _atomic_write_text(premarket_path, premarket_md)
+            _atomic_write_text(daily_path, premarket_md)
+
+            pub_snap = self._compose_published_snapshot(
+                today=today,
+                session_type="premarket",
+                config=config,
+                state=state,
+                account=account,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+                report_markdown=premarket_md,
+                premarket_plan=plan,
+            )
+            publish_res = await self.report_store.publish_snapshot(pub_snap)
+            return {
+                "status": "PREMARKET_BRIEFED",
+                "date": today,
+                "day_number": day_num,
+                "premarket_plan": plan.model_dump(),
+                "report_path": str(daily_path),
+                "premarket_report_path": str(premarket_path),
+                "publish": publish_res,
+            }
+        finally:
+            if should_close and isinstance(broker, KiwoomRestClient):
+                await broker.aclose()
 
     async def publish_latest_snapshot(
         self, *, now_kst: datetime | None = None

@@ -424,6 +424,32 @@ export interface TuningRecord {
   evidence_overfit_risk: string;
 }
 
+export interface PreMarketStockPlan {
+  symbol: string;
+  name: string;
+  current_price: number;
+  category: "BUY_CANDIDATE" | "WATCH" | "AVOID_OR_SELL";
+  composite_score: number;
+  news_score: number;
+  flow_score: number | null;
+  atr_stop_price: number;
+  rationale: string;
+  top_headline: string;
+}
+
+export interface PreMarketStrategyPlan {
+  date: string;
+  generated_at: string;
+  market_stance: "AGGRESSIVE" | "SELECTIVE_BUY" | "CAUTIOUS_WATCH" | "DEFENSIVE_HOLD";
+  stance_label: string;
+  headline_summary: string;
+  key_macro_drivers: string[];
+  buy_candidates: PreMarketStockPlan[];
+  watch_list: PreMarketStockPlan[];
+  avoid_or_sell_list: PreMarketStockPlan[];
+  execution_rules: string[];
+}
+
 export interface PublishedReportSnapshot {
   available: true;
   source: "vercel_blob" | "local_disk" | "empty";
@@ -434,7 +460,9 @@ export interface PublishedReportSnapshot {
   total_days: number;
   start_date: string;
   end_date: string;
-  last_session_type: "trade" | "review" | "publish";
+  last_session_type: "premarket" | "trade" | "review" | "publish";
+  report_phase?: "premarket" | "intraday_trade" | "postmarket_review";
+  premarket_plan?: PreMarketStrategyPlan | null;
   account: ReportAccountOverview;
   strategy: ReportStrategySummary;
   global_intel: GlobalIntelSnapshot;

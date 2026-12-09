@@ -374,3 +374,44 @@ async def test_report_blob_store_local_cloud_and_api_endpoint(
         empty_resp = client.get("/api/v1/experiment/report?report_date=2099-01-01")
         assert empty_resp.status_code == 200
         assert empty_resp.json()["available"] is False
+
+
+async def test_premarket_briefing_and_postmarket_two_part_markdown(tmp_path: Path) -> None:
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store,
+    )
+
+    morning_dt = datetime(2026, 12, 10, 8, 30, tzinfo=KST)
+    pre_res = await mgr.run_premarket_briefing(now_kst=morning_dt)
+    assert pre_res["status"] == "PREMARKET_BRIEFED"
+    assert pre_res["publish"]["local_saved"] is True
+    pre_md_path = Path(pre_res["premarket_report_path"])
+    daily_md_path = Path(pre_res["report_path"])
+    assert pre_md_path.exists()
+    assert daily_md_path.exists()
+    assert "[1부 · 장 시작 전]" in daily_md_path.read_text(encoding="utf-8")
+
+    snap_morning = await store.load_snapshot()
+    assert snap_morning is not None
+    assert snap_morning.report_phase == "premarket"
+    assert snap_morning.premarket_plan is not None
+
+    # Evening review updates the same daily MD to 2-part format and preserves premarket_plan
+    evening_dt = datetime(2026, 12, 10, 15, 45, tzinfo=KST)
+    rev_res = await mgr.run_review_and_improve(now_kst=evening_dt)
+    assert rev_res["status"] == "REVIEWED"
+    combined_md = Path(rev_res["report_path"]).read_text(encoding="utf-8")
+    assert "[1부 · 장 시작 전]" in combined_md
+    assert "[2부 · 장 마감 후]" in combined_md
+
+    snap_evening = await store.load_snapshot()
+    assert snap_evening is not None
+    assert snap_evening.report_phase == "postmarket_review"
+    assert snap_evening.premarket_plan is not None

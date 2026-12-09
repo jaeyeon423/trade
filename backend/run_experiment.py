@@ -20,6 +20,8 @@ from app.experiment.manager import MockExperimentManager  # noqa: E402
 async def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     settings = Settings()
     manager = MockExperimentManager(settings=settings)
+    if args.command == "premarket":
+        return await manager.run_premarket_briefing()
     if args.command == "trade":
         return await manager.run_trade_session(
             dry_run=args.dry_run,
@@ -40,6 +42,10 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser(
+        "premarket",
+        help="Generate pre-market investment strategy MD (1st daily update) & publish to Blob",
+    )
     trade_p = sub.add_parser("trade", help="Run intraday trading session (mock only)")
     trade_p.add_argument("--dry-run", action="store_true", help="Simulate without placing orders")
     trade_p.add_argument(

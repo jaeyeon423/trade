@@ -440,7 +440,46 @@ describe("BacktestPanel", () => {
       total_days: 30,
       start_date: "2026-12-10",
       end_date: "2027-01-09",
-      last_session_type: "review",
+      last_session_type: "premarket",
+      report_phase: "premarket",
+      premarket_plan: {
+        date: "2026-12-10",
+        generated_at: "2026-12-09T23:30:00Z",
+        market_stance: "SELECTIVE_BUY",
+        stance_label: "경계 속 선별 매수",
+        headline_summary: "매크로 CAUTION 국면에서 매수 후보 1종목(셀트리온) 선별",
+        key_macro_drivers: ["VIX 변동성 경계(20.7)"],
+        buy_candidates: [
+          {
+            symbol: "068270",
+            name: "셀트리온",
+            current_price: 222000,
+            category: "BUY_CANDIDATE",
+            composite_score: 0.27,
+            news_score: 0.16,
+            flow_score: 0.8,
+            atr_stop_price: 211000,
+            rationale: "외국인·기관 동반 순매수 + 단기 강세",
+            top_headline: "셀트리온 순매수 유입",
+          },
+        ],
+        watch_list: [],
+        avoid_or_sell_list: [
+          {
+            symbol: "000660",
+            name: "SK하이닉스",
+            current_price: 1229000,
+            category: "AVOID_OR_SELL",
+            composite_score: -0.29,
+            news_score: -0.03,
+            flow_score: -0.8,
+            atr_stop_price: 1080000,
+            rationale: "외인·기관 동반 순매도",
+            top_headline: "수출규제 경계",
+          },
+        ],
+        execution_rules: ["KIWOOM_ENV=mock · LIVE_TRADING_ENABLED=false"],
+      },
       account: {
         account_label: "키움 모의투자 (KIWOOM_ENV=mock)",
         total_equity: 100_000_000,
@@ -549,8 +588,11 @@ describe("BacktestPanel", () => {
 
     expect(screen.getAllByText("100,000,000원").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/Vercel Private Blob 동기화/i)).toBeInTheDocument();
+    expect(screen.getByText("장 시작 전 전략 브리핑")).toBeInTheDocument();
+    expect(screen.getByText("경계 속 선별 매수")).toBeInTheDocument();
+    expect(screen.getByText(/손절 예상 211,000원/)).toBeInTheDocument();
     expect(screen.getByText("1,229,000원")).toBeInTheDocument();
-    expect(screen.getByText(/동반 순매도/)).toBeInTheDocument();
+    expect(screen.getAllByText(/동반 순매도/).length).toBeGreaterThanOrEqual(2);
 
     fireEvent.click(screen.getByRole("button", { name: /일일 보고서 원문 보기/i }));
     expect(screen.getByText("# 일일 보고서 원문 테스트")).toBeInTheDocument();
