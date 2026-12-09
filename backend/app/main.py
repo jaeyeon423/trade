@@ -31,10 +31,18 @@ MAX_WS_CLIENTS = 32
 class AppContainer:
     """Holds shared stateful trading services for a FastAPI app instance."""
 
-    def __init__(self, settings: Settings, *, enable_live_intel: bool = True) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        enable_live_intel: bool = True,
+        enable_live_quotes: bool = False,
+    ) -> None:
         self.settings = settings
         self.order_lock = asyncio.Lock()
-        self.broker: BrokerClient = self._create_broker(settings)
+        self.broker: BrokerClient = self._create_broker(
+            settings, enable_live_quotes=enable_live_quotes
+        )
         self.risk = RiskManager(
             max_single_order_krw=settings.max_single_order_krw,
             max_daily_loss_pct=settings.max_daily_loss_pct,
@@ -51,12 +59,15 @@ class AppContainer:
         self.ws_clients: set[WebSocket] = set()
 
     @staticmethod
-    def _create_broker(settings: Settings) -> BrokerClient:
+    def _create_broker(
+        settings: Settings, *, enable_live_quotes: bool = False
+    ) -> BrokerClient:
         if settings.broker_mode == "kiwoom":
             return KiwoomRestClient(settings=settings)
         return PaperBroker(
             initial_cash=settings.initial_paper_cash,
             account_no="PAPER-KRX-01",
+            enable_live_quotes=enable_live_quotes,
         )
 
     async def build_snapshot(self, event_type: str = "snapshot") -> dict[str, Any]:
@@ -65,6 +76,8 @@ class AppContainer:
                 quotes = await self.broker.refresh_watchlist_quotes()
             except BrokerError:
                 quotes = self.broker.list_symbols()
+        elif isinstance(self.broker, PaperBroker) and self.broker.live_quotes_enabled:
+            quotes = await self.broker.refresh_watchlist_quotes()
         else:
             quotes = self.broker.list_symbols()
         account = await self.broker.get_account_summary()
@@ -124,12 +137,20 @@ def create_app(
     *,
     enable_background_ticks: bool = True,
     enable_live_intel: bool | None = None,
+    enable_live_quotes: bool | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     resolved_live_intel = (
         enable_background_ticks if enable_live_intel is None else enable_live_intel
     )
-    container = AppContainer(resolved_settings, enable_live_intel=resolved_live_intel)
+    resolved_live_quotes = (
+        enable_background_ticks if enable_live_quotes is None else enable_live_quotes
+    )
+    container = AppContainer(
+        resolved_settings,
+        enable_live_intel=resolved_live_intel,
+        enable_live_quotes=resolved_live_quotes,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -137,12 +158,19 @@ def create_app(
 
         async def _live_tick_loop() -> None:
             while True:
-                interval = 2.0 if isinstance(container.broker, PaperBroker) else 15.0
+                if isinstance(container.broker, PaperBroker):
+                    interval = 60.0 if container.broker.live_quotes_enabled else 2.0
+                else:
+                    interval = 15.0
                 await asyncio.sleep(interval)
                 try:
                     if isinstance(container.broker, PaperBroker):
-                        container.broker.step_ticks()
-                        await container.broadcast_snapshot(event_type="tick")
+                        if container.broker.live_quotes_enabled:
+                            if container.ws_clients:
+                                await container.broadcast_snapshot(event_type="tick")
+                        else:
+                            container.broker.step_ticks()
+                            await container.broadcast_snapshot(event_type="tick")
                     elif isinstance(container.broker, KiwoomRestClient) and container.ws_clients:
                         await container.broadcast_snapshot(event_type="tick")
                 except asyncio.CancelledError:

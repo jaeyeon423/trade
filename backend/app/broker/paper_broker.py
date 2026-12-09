@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import random
+import time
 from collections import deque
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
 
 from app.broker.base import (
     BrokerClient,
@@ -40,6 +46,72 @@ SEEDED_STOCKS: tuple[tuple[str, str, str, float, float], ...] = (
 )
 
 SEED_TRADING_DAYS = 560
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _parse_yahoo_candles(payload: dict[str, Any]) -> tuple[list[Candle], float | None]:
+    """Parse Yahoo Finance chart JSON into deduplicated ascending KST daily candles."""
+    results = (payload.get("chart") or {}).get("result") or []
+    if not results:
+        return [], None
+    result = results[0]
+    meta = result.get("meta") or {}
+    timestamps = result.get("timestamp") or []
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    volumes = quote.get("volume") or []
+
+    by_date: dict[str, Candle] = {}
+    for idx, ts in enumerate(timestamps):
+        raw_close = closes[idx] if idx < len(closes) else None
+        if raw_close is None:
+            continue
+        close_f = float(raw_close)
+        if not math.isfinite(close_f) or close_f <= 0:
+            continue
+
+        raw_open = opens[idx] if idx < len(opens) else None
+        open_f = (
+            float(raw_open)
+            if raw_open is not None and math.isfinite(float(raw_open)) and float(raw_open) > 0
+            else close_f
+        )
+        raw_high = highs[idx] if idx < len(highs) else None
+        high_candidates = [open_f, close_f]
+        if raw_high is not None and math.isfinite(float(raw_high)) and float(raw_high) > 0:
+            high_candidates.append(float(raw_high))
+        high_f = max(high_candidates)
+
+        raw_low = lows[idx] if idx < len(lows) else None
+        low_candidates = [open_f, close_f]
+        if raw_low is not None and math.isfinite(float(raw_low)) and float(raw_low) > 0:
+            low_candidates.append(float(raw_low))
+        low_f = min(low_candidates)
+
+        raw_vol = volumes[idx] if idx < len(volumes) else 0
+        vol_i = max(0, int(raw_vol)) if raw_vol is not None else 0
+
+        dt_str = datetime.fromtimestamp(float(ts), tz=KST).date().isoformat()
+        by_date[dt_str] = Candle(
+            date=dt_str,
+            open=round(open_f, 2),
+            high=round(high_f, 2),
+            low=round(low_f, 2),
+            close=round(close_f, 2),
+            volume=vol_i,
+        )
+
+    sorted_candles = [by_date[k] for k in sorted(by_date)]
+    raw_mkt = meta.get("regularMarketPrice")
+    mkt_price: float | None = None
+    if raw_mkt is not None:
+        mkt_f = float(raw_mkt)
+        if math.isfinite(mkt_f) and mkt_f > 0:
+            mkt_price = round(mkt_f, 2)
+    return sorted_candles, mkt_price
 
 
 def _round_krx_tick(price: float) -> float:
@@ -81,6 +153,11 @@ class PaperBroker(BrokerClient):
         initial_cash: float = 50_000_000.0,
         account_no: str = "PAPER-KRX-01",
         seed: int = 42,
+        *,
+        enable_live_quotes: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+        quote_ttl_seconds: float = 60.0,
+        candle_ttl_seconds: float = 300.0,
     ) -> None:
         self._account_no = account_no
         self._initial_cash = float(initial_cash)
@@ -92,7 +169,161 @@ class PaperBroker(BrokerClient):
         self._candles: dict[str, list[Candle]] = {}
         self._quotes: dict[str, QuoteTick] = {}
         self._meta: dict[str, tuple[str, str]] = {}
+        self._enable_live_quotes = enable_live_quotes
+        self._http = http_client
+        self._quote_ttl = quote_ttl_seconds
+        self._candle_ttl = candle_ttl_seconds
+        self._quote_lock = asyncio.Lock()
+        self._candle_locks: dict[str, asyncio.Lock] = {}
+        self._quotes_synced_at: float = 0.0
+        self._candles_synced_at: dict[str, float] = {}
         self._seed_market_data()
+
+    @property
+    def live_quotes_enabled(self) -> bool:
+        return self._enable_live_quotes
+
+    async def _fetch_yahoo_chart(
+        self,
+        client: httpx.AsyncClient,
+        symbol: str,
+        *,
+        range_str: str,
+    ) -> tuple[list[Candle], float | None]:
+        for suffix in (".KS", ".KQ"):
+            ticker = f"{symbol}{suffix}"
+            url = (
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+                f"?range={range_str}&interval=1d"
+            )
+            try:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    continue
+                candles, mkt_price = _parse_yahoo_candles(resp.json())
+                if candles:
+                    return candles, mkt_price
+            except Exception:
+                continue
+        return [], None
+
+    async def refresh_watchlist_quotes(self, *, force: bool = False) -> list[SymbolInfo]:
+        """Refresh watchlist quotes from real KRX Yahoo Finance data with TTL caching."""
+        if not self._enable_live_quotes:
+            return self.list_symbols()
+
+        async with self._quote_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._quotes_synced_at > 0.0
+                and (now_mono - self._quotes_synced_at) < self._quote_ttl
+            ):
+                return self.list_symbols()
+
+            headers = {"User-Agent": "Mozilla/5.0 (compatible; KiwoomQuantDesk/1.0)"}
+            owns_client = self._http is None
+            client = self._http or httpx.AsyncClient(
+                timeout=6.0, headers=headers, follow_redirects=True
+            )
+            try:
+                results = await asyncio.gather(
+                    *(
+                        self._fetch_yahoo_chart(client, sym, range_str="10d")
+                        for sym, _name, _mkt, _px, _vol in SEEDED_STOCKS
+                    )
+                )
+            finally:
+                if owns_client:
+                    await client.aclose()
+
+            any_updated = False
+            for (sym, name, _mkt, _px, _vol), (candles, mkt_price) in zip(
+                SEEDED_STOCKS, results, strict=True
+            ):
+                if not candles:
+                    continue
+                latest = candles[-1]
+                latest_price = mkt_price if mkt_price is not None else latest.close
+                prev_close = candles[-2].close if len(candles) >= 2 else latest_price
+                change = round(latest_price - prev_close, 2)
+                change_pct = round(
+                    (change / prev_close * 100.0) if prev_close > 0 else 0.0, 2
+                )
+                self._quotes[sym] = QuoteTick(
+                    symbol=sym,
+                    name=name,
+                    price=round(latest_price, 2),
+                    change=change,
+                    change_pct=change_pct,
+                    volume=latest.volume,
+                    timestamp=utc_now_iso(),
+                )
+                if sym in self._candles_synced_at and self._candles.get(sym):
+                    last_c = self._candles[sym][-1]
+                    if last_c.date == latest.date:
+                        self._candles[sym][-1] = last_c.model_copy(
+                            update={
+                                "close": round(latest_price, 2),
+                                "high": max(last_c.high, round(latest_price, 2)),
+                                "low": min(last_c.low, round(latest_price, 2)),
+                                "volume": max(last_c.volume, latest.volume),
+                            }
+                        )
+                any_updated = True
+
+            if any_updated:
+                self._quotes_synced_at = time.monotonic()
+            return self.list_symbols()
+
+    async def refresh_symbol_candles(
+        self, symbol: str, *, force: bool = False
+    ) -> list[Candle]:
+        """Fetch and cache up to 2 years of real KRX daily candles for a symbol."""
+        self._ensure_symbol(symbol)
+        if not self._enable_live_quotes:
+            return self._candles[symbol]
+
+        lock = self._candle_locks.setdefault(symbol, asyncio.Lock())
+        async with lock:
+            last_sync = self._candles_synced_at.get(symbol, 0.0)
+            if not force and last_sync > 0.0 and (time.monotonic() - last_sync) < self._candle_ttl:
+                return self._candles[symbol]
+
+            headers = {"User-Agent": "Mozilla/5.0 (compatible; KiwoomQuantDesk/1.0)"}
+            owns_client = self._http is None
+            client = self._http or httpx.AsyncClient(
+                timeout=6.0, headers=headers, follow_redirects=True
+            )
+            try:
+                candles, mkt_price = await self._fetch_yahoo_chart(
+                    client, symbol, range_str="2y"
+                )
+            finally:
+                if owns_client:
+                    await client.aclose()
+
+            if len(candles) >= 10:
+                self._candles[symbol] = candles
+                latest = candles[-1]
+                latest_price = mkt_price if mkt_price is not None else latest.close
+                prev_close = candles[-2].close if len(candles) >= 2 else latest_price
+                change = round(latest_price - prev_close, 2)
+                change_pct = round(
+                    (change / prev_close * 100.0) if prev_close > 0 else 0.0, 2
+                )
+                quote_name = self._meta.get(symbol, (symbol, "KRX"))[0]
+                self._quotes[symbol] = QuoteTick(
+                    symbol=symbol,
+                    name=quote_name,
+                    price=round(latest_price, 2),
+                    change=change,
+                    change_pct=change_pct,
+                    volume=latest.volume,
+                    timestamp=utc_now_iso(),
+                )
+                self._candles_synced_at[symbol] = time.monotonic()
+            return self._candles[symbol]
 
     def _seed_market_data(self) -> None:
         dates = _generate_trading_dates(SEED_TRADING_DAYS)
@@ -260,7 +491,10 @@ class PaperBroker(BrokerClient):
 
     async def get_daily_candles(self, symbol: str, days: int = 90) -> list[Candle]:
         self._ensure_symbol(symbol)
-        candles = self._candles[symbol]
+        if self._enable_live_quotes:
+            candles = await self.refresh_symbol_candles(symbol)
+        else:
+            candles = self._candles[symbol]
         selected = candles[-days:] if days > 0 else candles
         return [c.model_copy() for c in selected]
 

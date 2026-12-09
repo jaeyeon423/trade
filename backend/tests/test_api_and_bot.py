@@ -1,3 +1,6 @@
+import json
+
+import httpx
 import numpy as np
 import pandas as pd
 from fastapi.testclient import TestClient
@@ -292,3 +295,141 @@ async def test_autotrader_stop_loss_and_regime_block_live_paths() -> None:
     )
     status_after_regime = await trader.evaluate_once()
     assert status_after_regime.recent_events[0].action == "REGIME_BLOCKED"
+
+
+async def test_paper_broker_live_yahoo_krx_sync_cache_and_fallback() -> None:
+    call_count = 0
+
+    def _yahoo_chart_payload(
+        prices: list[float],
+        *,
+        market_price: float | None = None,
+        duplicate_last: bool = False,
+    ) -> bytes:
+        # 2026-12-08 00:00 UTC (09:00 KST) and consecutive days
+        base_ts = 1_796_688_000
+        timestamps = [base_ts + i * 86_400 for i in range(len(prices))]
+        opens = [p * 0.995 for p in prices]
+        highs = [p * 1.01 for p in prices]
+        lows = [p * 0.99 for p in prices]
+        closes = list(prices)
+        vols = [1_500_000 + i * 10_000 for i in range(len(prices))]
+        if duplicate_last:
+            timestamps.append(timestamps[-1] + 3600)
+            opens.append(opens[-1])
+            highs.append(highs[-1])
+            lows.append(lows[-1])
+            closes.append(closes[-1])
+            vols.append(vols[-1] + 50_000)
+
+        return json.dumps(
+            {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"regularMarketPrice": market_price or prices[-1]},
+                            "timestamp": timestamps,
+                            "indicators": {
+                                "quote": [
+                                    {
+                                        "open": opens,
+                                        "high": highs,
+                                        "low": lows,
+                                        "close": closes,
+                                        "volume": vols,
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+            }
+        ).encode("utf-8")
+
+    hynix_series = [1_200_000.0 + i * 5_000.0 for i in range(11)] + [1_270_000.0, 1_229_000.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        url = str(request.url)
+        if "000660.KS" in url:
+            return httpx.Response(
+                200,
+                content=_yahoo_chart_payload(
+                    hynix_series, market_price=1_229_000.0, duplicate_last=True
+                ),
+            )
+        if "005930.KS" in url:
+            return httpx.Response(
+                200,
+                content=_yahoo_chart_payload(
+                    [170_000.0 + i * 1_000.0 for i in range(11)] + [185_000.0, 182_400.0],
+                    market_price=182_400.0,
+                ),
+            )
+        if "999999.KS" in url:
+            return httpx.Response(404, text="Not Found")
+        if "999999.KQ" in url:
+            return httpx.Response(
+                200,
+                content=_yahoo_chart_payload(
+                    [15_000.0 + i * 100.0 for i in range(12)],
+                    market_price=16_100.0,
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_yahoo_chart_payload([100_000.0 + i * 500.0 for i in range(12)]),
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    broker = PaperBroker(
+        initial_cash=50_000_000.0,
+        enable_live_quotes=True,
+        http_client=client,
+        quote_ttl_seconds=60.0,
+        candle_ttl_seconds=300.0,
+    )
+    try:
+        symbols1 = await broker.refresh_watchlist_quotes()
+        calls_after_first = call_count
+        assert calls_after_first == 8
+
+        hynix = next(s for s in symbols1 if s.symbol == "000660")
+        assert hynix.quote.price == 1_229_000.0
+        assert hynix.quote.change == -41_000.0
+        assert hynix.quote.change_pct == round(-41_000.0 / 1_270_000.0 * 100.0, 2)
+
+        sec = next(s for s in symbols1 if s.symbol == "005930")
+        assert sec.quote.price == 182_400.0
+
+        # Second call within TTL must hit cache cleanly with 0 network calls
+        await broker.refresh_watchlist_quotes()
+        assert call_count == calls_after_first
+
+        # Candle fetch deduplicates dates and serves 000660 + KOSDAQ .KQ fallback
+        hynix_candles = await broker.get_daily_candles("000660", days=30)
+        assert len(hynix_candles) == len(hynix_series)
+        assert hynix_candles[-1].close == 1_229_000.0
+
+        kq_candles = await broker.get_daily_candles("999999", days=30)
+        assert len(kq_candles) == 12
+        assert broker.get_quote("999999").price == 16_100.0
+    finally:
+        await client.aclose()
+
+    # Outage fallback preserves deterministic offline quotes without raising
+    err_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+    )
+    err_broker = PaperBroker(
+        initial_cash=50_000_000.0,
+        enable_live_quotes=True,
+        http_client=err_client,
+    )
+    try:
+        fallback_syms = await err_broker.refresh_watchlist_quotes()
+        assert len(fallback_syms) == 8
+        assert fallback_syms[0].quote.price > 0
+    finally:
+        await err_client.aclose()

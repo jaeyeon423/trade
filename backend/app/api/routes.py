@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Requ
 
 from app.broker.base import BrokerError, OrderNotFoundError
 from app.broker.kiwoom_rest import KiwoomRestClient
+from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError
 from app.experiment.manager import MockExperimentManager
 from app.market_intel.models import GlobalIntelSnapshot
@@ -101,12 +102,16 @@ async def list_symbols(container: AppContainer = Depends(get_container)) -> list
             return await container.broker.refresh_watchlist_quotes()
         except (BrokerError, LiveTradingDisabledError):
             logger.warning("Failed to refresh Kiwoom watchlist quotes; returning cached list")
+    elif isinstance(container.broker, PaperBroker) and container.broker.live_quotes_enabled:
+        return await container.broker.refresh_watchlist_quotes()
     return container.broker.list_symbols()
 
 
 @router.get("/account", response_model=AccountSummary, dependencies=[Depends(require_api_auth)])
 async def get_account(container: AppContainer = Depends(get_container)) -> AccountSummary:
     try:
+        if isinstance(container.broker, PaperBroker) and container.broker.live_quotes_enabled:
+            await container.broker.refresh_watchlist_quotes()
         return await container.broker.get_account_summary()
     except (BrokerError, LiveTradingDisabledError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
@@ -170,6 +175,8 @@ async def create_order(
 ) -> OrderRecord:
     try:
         async with container.order_lock:
+            if isinstance(container.broker, PaperBroker) and container.broker.live_quotes_enabled:
+                await container.broker.refresh_watchlist_quotes()
             account = await container.broker.get_account_summary()
             open_orders = await container.broker.list_orders()
             if order.order_type == OrderType.LIMIT and order.price is not None:

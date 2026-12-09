@@ -36,16 +36,20 @@ export function OrderPanel({
   const [submitting, setSubmitting] = useState(false);
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
 
-  const symbolsRef = useRef(symbols);
-  symbolsRef.current = symbols;
+  const lastAutoSyncedSymbolRef = useRef<string | null>(null);
 
   useEffect(() => {
     setSymbolInput(selectedSymbol);
-    const matched = symbolsRef.current.find((s) => s.symbol === selectedSymbol);
-    if (matched && matched.quote.price > 0) {
+    const matched = symbols.find((s) => s.symbol === selectedSymbol);
+    if (
+      matched &&
+      matched.quote.price > 0 &&
+      lastAutoSyncedSymbolRef.current !== selectedSymbol
+    ) {
       setPrice(String(Math.round(matched.quote.price)));
+      lastAutoSyncedSymbolRef.current = selectedSymbol;
     }
-  }, [selectedSymbol]);
+  }, [selectedSymbol, symbols]);
 
   const handleOrderSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
