@@ -1,0 +1,219 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import { BacktestPanel } from "@/components/BacktestPanel";
+import { OrderPanel } from "@/components/OrderPanel";
+import { PriceChart } from "@/components/PriceChart";
+import { StatusHeader } from "@/components/StatusHeader";
+import { formatKRW, formatSignedPct, isValidKrxSymbol } from "@/lib/format";
+import type { BacktestResult, Candle, SymbolInfo } from "@/lib/types";
+
+const SAMPLE_SYMBOLS: SymbolInfo[] = [
+  {
+    symbol: "005930",
+    name: "삼성전자",
+    market: "KOSPI",
+    quote: {
+      symbol: "005930",
+      name: "삼성전자",
+      price: 72500,
+      change: 1200,
+      change_pct: 1.68,
+      volume: 1245000,
+      timestamp: "2026-12-09T09:00:00Z",
+    },
+  },
+  {
+    symbol: "000660",
+    name: "SK하이닉스",
+    market: "KOSPI",
+    quote: {
+      symbol: "000660",
+      name: "SK하이닉스",
+      price: 192000,
+      change: -1500,
+      change_pct: -0.78,
+      volume: 850000,
+      timestamp: "2026-12-09T09:00:00Z",
+    },
+  },
+];
+
+const SAMPLE_CANDLES: Candle[] = [
+  {
+    date: "2026-12-05",
+    open: 70000,
+    high: 71500,
+    low: 69500,
+    close: 71000,
+    volume: 1000000,
+    sma20: 70200,
+    sma60: 69000,
+    rsi14: 54.2,
+  },
+  {
+    date: "2026-12-08",
+    open: 71000,
+    high: 72200,
+    low: 70800,
+    close: 71800,
+    volume: 1100000,
+    sma20: 70400,
+    sma60: 69100,
+    rsi14: 58.1,
+  },
+  {
+    date: "2026-12-09",
+    open: 71800,
+    high: 73000,
+    low: 71500,
+    close: 72500,
+    volume: 1245000,
+    sma20: 70700,
+    sma60: 69250,
+    rsi14: 61.5,
+  },
+];
+
+describe("Format utilities", () => {
+  it("formats KRW, signed percentages, and validates 6-digit KRX codes", () => {
+    expect(formatKRW(50000000)).toBe("50,000,000원");
+    expect(formatSignedPct(1.68)).toBe("+1.68%");
+    expect(formatSignedPct(-0.78)).toBe("-0.78%");
+    expect(isValidKrxSymbol("005930")).toBe(true);
+    expect(isValidKrxSymbol("5930")).toBe(false);
+    expect(isValidKrxSymbol("AAPL")).toBe(false);
+  });
+});
+
+describe("StatusHeader", () => {
+  it("renders mode badge, bot status, and triggers Kill-Switch callback", () => {
+    const onToggleKillSwitch = vi.fn();
+    render(
+      <StatusHeader
+        brokerMode="paper"
+        kiwoomEnv="mock"
+        wsConnected={true}
+        killSwitchActive={false}
+        botRunning={true}
+        activeTab="terminal"
+        onSelectTab={vi.fn()}
+        onToggleKillSwitch={onToggleKillSwitch}
+        onToggleBot={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/PAPER/i)).toBeInTheDocument();
+    expect(screen.getByText(/KIWOOM MOCK/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /킬스위치|Kill-Switch/i }));
+    expect(onToggleKillSwitch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OrderPanel", () => {
+  it("validates 6-digit KRX symbol and submits valid limit buy order", async () => {
+    const onSubmitOrder = vi.fn().mockResolvedValue(undefined);
+    render(
+      <OrderPanel
+        symbols={SAMPLE_SYMBOLS}
+        selectedSymbol="005930"
+        onSelectSymbol={vi.fn()}
+        orders={[]}
+        killSwitchActive={false}
+        errorMessage="테스트 리스크 경고"
+        onSubmitOrder={onSubmitOrder}
+        onCancelOrder={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("테스트 리스크 경고")).toBeInTheDocument();
+
+    const symbolInput = screen.getByLabelText("종목코드");
+    fireEvent.change(symbolInput, { target: { value: "123" } });
+    fireEvent.click(screen.getByRole("button", { name: /주문 전송/i }));
+
+    expect(screen.getByText(/6자리 숫자/i)).toBeInTheDocument();
+    expect(onSubmitOrder).not.toHaveBeenCalled();
+
+    fireEvent.change(symbolInput, { target: { value: "005930" } });
+    fireEvent.change(screen.getByLabelText("주문수량"), { target: { value: "10" } });
+    fireEvent.change(screen.getByLabelText("주문단가"), { target: { value: "72500" } });
+    fireEvent.click(screen.getByRole("button", { name: /주문 전송/i }));
+
+    await waitFor(() => {
+      expect(onSubmitOrder).toHaveBeenCalledWith({
+        symbol: "005930",
+        side: "BUY",
+        order_type: "LIMIT",
+        quantity: 10,
+        price: 72500,
+      });
+    });
+  });
+});
+
+describe("PriceChart", () => {
+  it("renders SVG candlestick chart and SMA20/SMA60 paths", () => {
+    render(<PriceChart symbol="005930" symbolName="삼성전자" candles={SAMPLE_CANDLES} />);
+    const svg = screen.getByTestId("candlestick-chart");
+    expect(svg).toBeInTheDocument();
+    expect(screen.getByTestId("sma20-line")).toBeInTheDocument();
+    expect(screen.getByTestId("sma60-line")).toBeInTheDocument();
+  });
+});
+
+describe("BacktestPanel", () => {
+  it("runs backtest and displays KPI metrics and trade log", async () => {
+    const mockResult: BacktestResult = {
+      symbol: "005930",
+      strategy: "sma_crossover",
+      initial_capital: 10000000,
+      final_equity: 11250000,
+      total_return_pct: 12.5,
+      cagr_pct: 18.4,
+      max_drawdown_pct: 4.2,
+      sharpe_ratio: 1.45,
+      win_rate_pct: 66.7,
+      total_trades: 3,
+      equity_curve: [
+        { date: "2026-10-01", equity: 10000000, drawdown_pct: 0 },
+        { date: "2026-12-09", equity: 11250000, drawdown_pct: 0 },
+      ],
+      trades: [
+        {
+          entry_date: "2026-10-10",
+          exit_date: "2026-11-05",
+          entry_price: 70000,
+          exit_price: 75000,
+          quantity: 100,
+          pnl: 420000,
+          return_pct: 6.0,
+        },
+      ],
+    };
+
+    const onRunBacktest = vi.fn().mockResolvedValue(mockResult);
+    render(
+      <BacktestPanel
+        symbols={SAMPLE_SYMBOLS}
+        defaultSymbol="005930"
+        result={mockResult}
+        loading={false}
+        onRunBacktest={onRunBacktest}
+      />
+    );
+
+    expect(screen.getByText("총 수익률")).toBeInTheDocument();
+    expect(screen.getByText("최대 낙폭 (MDD)")).toBeInTheDocument();
+    expect(screen.getByText("샤프 지수")).toBeInTheDocument();
+    expect(screen.getByText("승률")).toBeInTheDocument();
+    expect(screen.getByText("+12.50%")).toBeInTheDocument();
+    expect(screen.getByText("2026-10-10")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /백테스트 실행/i }));
+    await waitFor(() => {
+      expect(onRunBacktest).toHaveBeenCalledTimes(1);
+    });
+  });
+});
