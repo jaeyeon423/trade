@@ -1,0 +1,614 @@
+"use client";
+
+import { useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  FileText,
+  RefreshCw,
+  ShieldCheck,
+  TrendingUp,
+} from "lucide-react";
+
+import { formatKRW, formatSignedKRW, formatSignedPct, krxColorClass } from "@/lib/format";
+import type { ExperimentReportResponse, PublishedReportSnapshot } from "@/lib/types";
+
+interface DailyReportDashboardProps {
+  report: ExperimentReportResponse | null;
+  loading: boolean;
+  selectedDate: string;
+  onSelectDate: (date: string) => void;
+  onRefresh: () => void;
+}
+
+function formatKstTimestamp(iso: string): string {
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso;
+    return dt.toLocaleString("ko-KR", {
+      timeZone: "Asia/Seoul",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function actionBadgeStyle(action: string): { label: string; cls: string } {
+  if (action.includes("BUY")) {
+    return { label: action, cls: "border-red-500/40 bg-red-500/15 text-red-300" };
+  }
+  if (
+    action.includes("SELL") &&
+    action !== "SKIP_SELL" &&
+    action !== "SELL_WATCH"
+  ) {
+    return { label: action, cls: "border-blue-500/40 bg-blue-500/15 text-blue-300" };
+  }
+  if (
+    action.includes("STOP") ||
+    action.includes("EXIT") ||
+    action.includes("BLOCKED")
+  ) {
+    return { label: action, cls: "border-amber-500/40 bg-amber-500/15 text-amber-200" };
+  }
+  if (action === "SELL_WATCH") {
+    return { label: "매도/관망", cls: "border-blue-500/30 bg-blue-500/10 text-blue-300" };
+  }
+  return { label: action, cls: "border-slate-700 bg-slate-800 text-slate-300" };
+}
+
+function tuningBadgeStyle(action: string): string {
+  if (action === "DEFENSE_TIGHTEN") return "border-red-500/40 bg-red-500/15 text-red-300";
+  if (action === "SWITCH_STRATEGY") return "border-indigo-500/40 bg-indigo-500/15 text-indigo-300";
+  if (action === "TUNE_PARAMS") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  return "border-slate-600 bg-slate-800 text-slate-200";
+}
+
+function newsBiasBadge(bias: string, score: number): { label: string; cls: string } {
+  const txt = `${score >= 0 ? "+" : ""}${score.toFixed(2)}`;
+  if (bias === "BULLISH") return { label: `호재 ${txt}`, cls: "bg-red-500/15 text-red-300" };
+  if (bias === "BEARISH") return { label: `악재 ${txt}`, cls: "bg-blue-500/15 text-blue-300" };
+  return { label: `중립 ${txt}`, cls: "bg-slate-800 text-slate-300" };
+}
+
+function EquityProgressChart({ snapshot }: { snapshot: PublishedReportSnapshot }) {
+  const points = snapshot.daily_snapshots;
+  if (points.length < 2) return null;
+
+  const w = 680;
+  const h = 160;
+  const allVals = points.flatMap((p) => [p.cumulative_return_pct, p.benchmark_cum_return_pct]);
+  const minVal = Math.min(...allVals, -1);
+  const maxVal = Math.max(...allVals, 1);
+  const span = Math.max(maxVal - minVal, 0.5);
+
+  const toPath = (getVal: (pt: (typeof points)[number]) => number) =>
+    points
+      .map((pt, idx) => {
+        const x = (idx / (points.length - 1)) * w;
+        const y = h - 14 - ((getVal(pt) - minVal) / span) * (h - 28);
+        return `${idx === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  return (
+    <div className="mb-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+      <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
+        <span>30일 누적 수익률 vs KOSPI 8종목 단순보유(B&amp;H)</span>
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1 text-emerald-300">
+            <span className="h-2 w-2 rounded-full bg-emerald-400" /> 전략 누적 수익률
+          </span>
+          <span className="inline-flex items-center gap-1 text-slate-400">
+            <span className="h-2 w-2 rounded-full bg-slate-500" /> 단순 보유(B&amp;H)
+          </span>
+        </div>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full" aria-label="누적 수익률 추이 차트">
+        <path d={toPath((p) => p.benchmark_cum_return_pct)} fill="none" stroke="#64748b" strokeWidth="2" strokeDasharray="4 4" />
+        <path d={toPath((p) => p.cumulative_return_pct)} fill="none" stroke="#34d399" strokeWidth="2.5" />
+      </svg>
+    </div>
+  );
+}
+
+export function DailyReportDashboard({
+  report,
+  loading,
+  selectedDate,
+  onSelectDate,
+  onRefresh,
+}: DailyReportDashboardProps) {
+  const [markdownOpen, setMarkdownOpen] = useState(false);
+
+  if (loading && !report) {
+    return (
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center text-sm text-slate-400">
+        로컬 키움 모의투자 일일 보고서를 불러오는 중입니다...
+      </section>
+    );
+  }
+
+  if (!report || !report.available) {
+    return (
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center">
+        <FileText className="mx-auto mb-2 h-8 w-8 text-slate-500" aria-hidden="true" />
+        <h2 className="text-base font-semibold text-slate-100">
+          아직 업로드된 일일 운용 보고서가 없습니다
+        </h2>
+        <p className="mt-1 text-xs text-slate-400">
+          {report && !report.available
+            ? report.message
+            : "로컬에서 자동매매 또는 일일 리뷰를 실행하면 보고서가 Vercel로 자동 동기화됩니다."}
+        </p>
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          다시 불러오기
+        </button>
+      </section>
+    );
+  }
+
+  const { account, strategy, global_intel: intel } = report;
+  const cashWeightPct =
+    account.total_equity > 0 ? (account.cash / account.total_equity) * 100 : 100;
+  const latestTuning =
+    report.tuning_history.length > 0
+      ? report.tuning_history[report.tuning_history.length - 1]
+      : null;
+
+  return (
+    <div className="space-y-5">
+      {/* Top Status Banner */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <FileText className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              <h2 className="text-base font-semibold text-slate-100">
+                로컬 키움 모의투자 일일 운용 리포트
+              </h2>
+              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300">
+                Day {report.day_number}/{report.total_days}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 text-[11px] text-slate-300">
+                <ShieldCheck className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                {account.account_label}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] text-sky-300">
+                <Cloud className="h-3 w-3" aria-hidden="true" />
+                {report.source === "vercel_blob"
+                  ? "Vercel Private Blob 동기화"
+                  : "로컬 보고서"}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              기준일 {report.report_date} · 최근 동기화 {formatKstTimestamp(report.published_at)} · 기간{" "}
+              {report.start_date} ~ {report.end_date}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="보고서 날짜 선택"
+              value={selectedDate || report.report_date}
+              onChange={(e) => onSelectDate(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+            >
+              {(report.available_dates.length > 0
+                ? report.available_dates
+                : [report.report_date]
+              ).map((dt) => (
+                <option key={dt} value={dt}>
+                  {dt}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onRefresh}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+              새로고침
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Account Overview KPI Cards */}
+      <section aria-label="키움 모의계좌 요약" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <p className="text-xs text-slate-400">총 평가자산 (실제 모의계좌)</p>
+          <p className="mt-1 text-xl font-bold text-slate-100">{formatKRW(account.total_equity)}</p>
+          <p className="mt-0.5 text-[11px] text-slate-500">
+            주식 평가액 {formatKRW(account.invested_value)}
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <p className="text-xs text-slate-400">주문 가능 예수금</p>
+          <p className="mt-1 text-xl font-bold text-slate-100">{formatKRW(account.cash)}</p>
+          <p className="mt-0.5 text-[11px] text-slate-500">현금 비중 {cashWeightPct.toFixed(1)}%</p>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <p className="text-xs text-slate-400">누적 / 일간 수익률</p>
+          <p className={`mt-1 text-xl font-bold ${krxColorClass(account.cumulative_return_pct)}`}>
+            {formatSignedPct(account.cumulative_return_pct)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            일간 {formatSignedPct(account.daily_return_pct)} · B&amp;H 대비{" "}
+            <span className={krxColorClass(account.alpha_pct)}>
+              {account.alpha_pct >= 0 ? "+" : ""}
+              {account.alpha_pct.toFixed(2)}%p
+            </span>
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <p className="text-xs text-slate-400">최대 낙폭 (MDD) &amp; 보유</p>
+          <p className="mt-1 text-xl font-bold text-amber-300">-{account.mdd_pct.toFixed(2)}%</p>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            보유 종목 {account.positions.length}개 · 미실현{" "}
+            {formatSignedKRW(account.unrealized_pnl)}
+          </p>
+        </div>
+      </section>
+
+      {/* Strategy + Autonomous Tuning Cards */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-slate-100">
+                오늘의 투자 전략: {strategy.strategy_label}
+              </h3>
+            </div>
+            <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300">
+              {strategy.strategy}
+            </span>
+          </div>
+
+          <div className="mb-3 space-y-1.5">
+            <div className="flex justify-between text-[11px] text-slate-400">
+              <span>의사결정 가중치 (뉴스·수급·매크로 85% + 단기추세 15%)</span>
+            </div>
+            <div className="flex h-3 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                style={{ width: `${Math.round(strategy.news_weight * 100)}%` }}
+                className="bg-emerald-500"
+                title={`종목별 최신 뉴스 ${Math.round(strategy.news_weight * 100)}%`}
+              />
+              <div
+                style={{ width: `${Math.round(strategy.flow_weight * 100)}%` }}
+                className="bg-sky-500"
+                title={`외국인·기관 수급 ${Math.round(strategy.flow_weight * 100)}%`}
+              />
+              <div
+                style={{ width: `${Math.round(strategy.global_weight * 100)}%` }}
+                className="bg-indigo-500"
+                title={`글로벌 매크로 ${Math.round(strategy.global_weight * 100)}%`}
+              />
+              <div
+                style={{ width: `${Math.round(strategy.price_weight * 100)}%` }}
+                className="bg-amber-500"
+                title={`단기 20일 추세 ${Math.round(strategy.price_weight * 100)}%`}
+              />
+            </div>
+            <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                종목뉴스 {Math.round(strategy.news_weight * 100)}%
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-sky-500" />
+                키움수급 {Math.round(strategy.flow_weight * 100)}%
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-indigo-500" />
+                글로벌매크로 {Math.round(strategy.global_weight * 100)}%
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                최근20일추세 {Math.round(strategy.price_weight * 100)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <p className="text-[10px] text-slate-400">뉴스 매수 문턱</p>
+              <p className="font-semibold text-slate-100">+{strategy.news_buy_threshold.toFixed(2)}</p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <p className="text-[10px] text-slate-400">단기 학습 구간</p>
+              <p className="font-semibold text-slate-100">{strategy.learning_window_days}거래일</p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <p className="text-[10px] text-slate-400">ATR 손절/트레일</p>
+              <p className="font-semibold text-slate-100">
+                {strategy.stop_loss_atr_mult}x / {strategy.trailing_stop_atr_mult}x
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <p className="text-[10px] text-slate-400">변동성 타겟</p>
+              <p className="font-semibold text-slate-100">{strategy.target_volatility_pct}%</p>
+            </div>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-100">일일 검증 &amp; 자율 개선 결정</h3>
+            {latestTuning && (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${tuningBadgeStyle(
+                  latestTuning.action
+                )}`}
+              >
+                {latestTuning.action}
+              </span>
+            )}
+          </div>
+          {latestTuning ? (
+            <div className="space-y-2 text-xs">
+              <p className="text-slate-200">{latestTuning.reason}</p>
+              <p className="text-[11px] text-slate-400">
+                전략 상태: `{latestTuning.previous_strategy}` → `{latestTuning.new_strategy}` (일자{" "}
+                {latestTuning.date})
+              </p>
+              {Object.keys(latestTuning.changes).length > 0 ? (
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                  <p className="mb-1 text-[11px] font-semibold text-slate-300">파라미터 조정 내역</p>
+                  <ul className="space-y-0.5 text-[11px] text-slate-300">
+                    {Object.entries(latestTuning.changes).map(([k, diff]) => (
+                      <li key={k}>
+                        • {k}: {String(diff.from)} → {String(diff.to)}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[11px] text-slate-400">
+                  파라미터 변경 없음 (현재 매크로·뉴스 가드 및 방어 수치 유지)
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-400">장 마감 리뷰 실행 시 튜닝 판단이 기록됩니다.</p>
+          )}
+        </section>
+      </div>
+
+      {/* Holdings & Today's Trade Actions */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-6">
+          <h3 className="mb-3 text-sm font-semibold text-slate-100">실제 모의계좌 보유 종목</h3>
+          {account.positions.length === 0 ? (
+            <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-400">
+              현재 보유 중인 종목이 없습니다 (전액 예수금 방어 대기).
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                    <th className="py-2">종목</th>
+                    <th className="py-2 text-right">수량</th>
+                    <th className="py-2 text-right">평균단가</th>
+                    <th className="py-2 text-right">현재가</th>
+                    <th className="py-2 text-right">평가손익</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {account.positions.map((pos) => (
+                    <tr key={pos.symbol}>
+                      <td className="py-2 font-medium text-slate-100">
+                        {pos.name} <span className="text-slate-500">({pos.symbol})</span>
+                      </td>
+                      <td className="py-2 text-right text-slate-200">{pos.quantity}주</td>
+                      <td className="py-2 text-right text-slate-300">{formatKRW(pos.avg_price)}</td>
+                      <td className="py-2 text-right text-slate-100">{formatKRW(pos.current_price)}</td>
+                      <td className={`py-2 text-right font-semibold ${krxColorClass(pos.unrealized_pnl)}`}>
+                        {formatSignedKRW(pos.unrealized_pnl)} ({formatSignedPct(pos.return_pct)})
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 lg:col-span-6">
+          <h3 className="mb-3 text-sm font-semibold text-slate-100">당일 매수·매도 및 방어 로그</h3>
+          {report.today_actions.length === 0 ? (
+            <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-400">
+              당일 체결 또는 매매 대기 기록이 없습니다. 아래 8종목 실시간 판단표를 참고하세요.
+            </p>
+          ) : (
+            <div className="max-h-64 space-y-1.5 overflow-y-auto text-xs">
+              {report.today_actions.map((log, idx) => {
+                const badge = actionBadgeStyle(log.action);
+                return (
+                  <div
+                    key={`${log.symbol}-${log.action}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-3 py-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                        {badge.label}
+                      </span>
+                      <span className="font-medium text-slate-100">
+                        {log.symbol_name} ({log.symbol})
+                      </span>
+                      {log.quantity > 0 && (
+                        <span className="text-slate-300">
+                          {log.quantity}주 @ {formatKRW(log.price)}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-slate-400">{log.detail}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 8-Stock News + Kiwoom ka10059 Flow + Signal Table */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              KOSPI 8종목 최신 뉴스 · 키움 외국인/기관 수급(`ka10059`) · 종합 판단
+            </h3>
+            <p className="text-xs text-slate-400">
+              매크로 국면 `{intel.regime}` (종합 {intel.combined_score >= 0 ? "+" : ""}
+              {intel.combined_score.toFixed(2)}, 매수 비중 {Math.round(intel.buy_size_multiplier * 100)}%)
+              {intel.risk_off_reasons.length > 0 ? ` · ${intel.risk_off_reasons.join(", ")}` : ""}
+            </p>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                <th className="py-2 pr-3">종목</th>
+                <th className="py-2 pr-3 text-right">키움 현재가</th>
+                <th className="py-2 pr-3">종목 뉴스 감성</th>
+                <th className="py-2 pr-3">외인·기관 3일 수급</th>
+                <th className="py-2 pr-3 text-right">종합 점수</th>
+                <th className="py-2 pr-3">판단</th>
+                <th className="py-2">핵심 헤드라인</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {report.symbol_evaluations.map((ev) => {
+                const nBadge = newsBiasBadge(ev.symbol_news_bias, ev.symbol_news_score);
+                const aBadge = actionBadgeStyle(ev.action);
+                return (
+                  <tr key={ev.symbol} className="hover:bg-slate-950/50">
+                    <td className="py-2 pr-3 font-medium text-slate-100 whitespace-nowrap">
+                      {ev.name} <span className="text-slate-500">({ev.symbol})</span>
+                    </td>
+                    <td className="py-2 pr-3 text-right font-semibold text-slate-100 whitespace-nowrap">
+                      {formatKRW(ev.price)}
+                    </td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${nBadge.cls}`}>
+                        {nBadge.label}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 text-[11px] text-slate-300">
+                      {ev.flow_summary || "수급 데이터 없음"}
+                    </td>
+                    <td className={`py-2 pr-3 text-right font-bold whitespace-nowrap ${krxColorClass(ev.composite_score)}`}>
+                      {ev.composite_score >= 0 ? "+" : ""}
+                      {ev.composite_score.toFixed(2)}
+                    </td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${aBadge.cls}`}>
+                        {aBadge.label}
+                      </span>
+                    </td>
+                    <td className="max-w-xs truncate py-2 text-[11px] text-slate-400" title={ev.top_headline}>
+                      {ev.top_headline || ev.detail}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 30-Day History + Collapsible Markdown */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-100">30일 누적 기록 &amp; 보고서 원문</h3>
+          {report.report_markdown && (
+            <button
+              type="button"
+              onClick={() => setMarkdownOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              {markdownOpen ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" /> 원문 접기
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> 일일 보고서 원문 보기
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        <EquityProgressChart snapshot={report} />
+
+        {report.daily_snapshots.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                  <th className="py-1.5">날짜</th>
+                  <th className="py-1.5 text-right">Day</th>
+                  <th className="py-1.5">전략</th>
+                  <th className="py-1.5 text-right">총 평가자산</th>
+                  <th className="py-1.5 text-right">일간</th>
+                  <th className="py-1.5 text-right">누적</th>
+                  <th className="py-1.5 text-right">B&amp;H 대비 Alpha</th>
+                  <th className="py-1.5 text-right">MDD</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {[...report.daily_snapshots].reverse().map((row) => (
+                  <tr key={row.date}>
+                    <td className="py-1.5 text-slate-200">{row.date}</td>
+                    <td className="py-1.5 text-right text-slate-400">{row.day_number}/30</td>
+                    <td className="py-1.5 text-slate-300">{row.strategy}</td>
+                    <td className="py-1.5 text-right text-slate-100">{formatKRW(row.total_equity)}</td>
+                    <td className={`py-1.5 text-right ${krxColorClass(row.daily_return_pct)}`}>
+                      {formatSignedPct(row.daily_return_pct)}
+                    </td>
+                    <td className={`py-1.5 text-right font-semibold ${krxColorClass(row.cumulative_return_pct)}`}>
+                      {formatSignedPct(row.cumulative_return_pct)}
+                    </td>
+                    <td className={`py-1.5 text-right ${krxColorClass(row.alpha_pct)}`}>
+                      {row.alpha_pct >= 0 ? "+" : ""}
+                      {row.alpha_pct.toFixed(2)}%p
+                    </td>
+                    <td className="py-1.5 text-right text-amber-300">-{row.mdd_pct.toFixed(2)}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {markdownOpen && report.report_markdown && (
+          <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs leading-relaxed text-slate-300">
+            {report.report_markdown}
+          </pre>
+        )}
+      </section>
+    </div>
+  );
+}

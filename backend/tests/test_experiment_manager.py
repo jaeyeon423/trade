@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -9,7 +10,15 @@ from fastapi.testclient import TestClient
 from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError, Settings
 from app.experiment.manager import MockExperimentManager, assert_mock_only
+from app.experiment.models import (
+    PublishedReportSnapshot,
+    ReportAccountOverview,
+    ReportStrategySummary,
+    SymbolEvaluationSummary,
+)
+from app.experiment.report_store import ReportBlobStore
 from app.main import create_app
+from app.market_intel.models import GlobalIntelSnapshot
 from app.market_intel.service import GlobalMarketIntelService
 from app.models.schemas import Candle, OrderRequest, OrderSide, OrderType, StrategyName
 
@@ -21,6 +30,8 @@ def _mock_settings() -> Settings:
         broker_mode="paper",
         kiwoom_env="mock",
         live_trading_enabled=False,
+        blob_read_write_token="",
+        blob_store_id="",
         initial_paper_cash=100_000_000.0,
         max_single_order_krw=10_000_000.0,
         max_daily_loss_pct=3.0,
@@ -238,3 +249,128 @@ def test_experiment_status_endpoint() -> None:
         body = resp.json()
         assert body["experiment_id"] == "mock-30d"
         assert body["mock_only"] is True
+
+
+async def test_report_blob_store_local_cloud_and_api_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify invalid report_date raises ValueError against path traversal
+    local_settings = _mock_settings()
+    store_local = ReportBlobStore(local_settings, local_dir=tmp_path)
+    with pytest.raises(ValueError, match="Invalid report_date"):
+        await store_local.load_snapshot("../secret")
+
+    # Verify review automatically writes public_report.json with 8 evaluations and masked account
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    mgr = MockExperimentManager(
+        local_settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store_local,
+    )
+    rev = await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 10, 15, 45, tzinfo=KST))
+    assert rev["publish"]["local_saved"] is True
+    assert rev["publish"]["cloud_synced"] is False
+    loaded_local = await store_local.load_snapshot()
+    assert loaded_local is not None
+    assert loaded_local.source == "local_disk"
+    assert len(loaded_local.symbol_evaluations) == 8
+    assert loaded_local.account.account_label == "키움 모의투자 (KIWOOM_ENV=mock)"
+    assert "1234567801" not in loaded_local.model_dump_json()
+
+    # Verify mocked Vercel Blob put_blob / get_blob round-trip
+    blob_memory: dict[str, bytes] = {}
+
+    async def fake_put_blob(
+        pathname: str,
+        body: bytes,
+        *,
+        access: str,
+        content_type: str | None = None,
+        add_random_suffix: bool = False,
+        allow_overwrite: bool = False,
+        cache_control_max_age: int | None = None,
+    ) -> SimpleNamespace:
+        assert access == "private"
+        assert allow_overwrite is True
+        blob_memory[pathname] = body
+        return SimpleNamespace(pathname=pathname, url=f"https://blob.vercel/{pathname}")
+
+    async def fake_get_blob(pathname: str, *, access: str) -> SimpleNamespace:
+        assert access == "private"
+        if pathname not in blob_memory:
+            raise FileNotFoundError(pathname)
+        return SimpleNamespace(body=blob_memory[pathname])
+
+    import vercel.blob as vblob
+
+    monkeypatch.setattr(vblob, "put_blob", fake_put_blob)
+    monkeypatch.setattr(vblob, "get_blob", fake_get_blob)
+
+    cloud_settings = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        blob_read_write_token="vercel_blob_rw_test_tok",
+        blob_store_id="store_test",
+    )
+    store_cloud = ReportBlobStore(cloud_settings, local_dir=tmp_path / "cloud")
+    sample_snap = PublishedReportSnapshot(
+        report_date="2026-12-10",
+        day_number=1,
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        account=ReportAccountOverview(total_equity=100_000_000.0, cash=100_000_000.0),
+        strategy=ReportStrategySummary(
+            strategy="news_catalyst",
+            strategy_label="최신 뉴스·수급 주도형",
+            learning_window_days=60,
+            news_buy_threshold=0.22,
+            news_sell_threshold=-0.22,
+            news_weight=0.4,
+            flow_weight=0.25,
+            global_weight=0.2,
+            price_weight=0.15,
+            stop_loss_atr_mult=2.0,
+            trailing_stop_atr_mult=2.5,
+            target_volatility_pct=15.0,
+            use_regime_filter=True,
+            use_global_intel=True,
+            use_investor_flow=True,
+        ),
+        global_intel=GlobalIntelSnapshot(fetched_at="2026-12-10T06:45:00Z"),
+        symbol_evaluations=[
+            SymbolEvaluationSummary(
+                symbol="000660", name="SK하이닉스", price=1_229_000.0, action="SKIP_SELL"
+            )
+        ],
+        report_markdown="# Test Report\n",
+    )
+    pub_res = await store_cloud.publish_snapshot(sample_snap)
+    assert pub_res["cloud_synced"] is True
+    assert "reports/latest.json" in blob_memory
+    assert "reports/by-date/2026-12-10.json" in blob_memory
+
+    loaded_cloud = await store_cloud.load_snapshot("2026-12-10")
+    assert loaded_cloud is not None
+    assert loaded_cloud.source == "vercel_blob"
+    assert loaded_cloud.symbol_evaluations[0].price == 1_229_000.0
+
+    # Verify FastAPI GET /api/v1/experiment/report endpoint (empty + mocked + validation)
+    app = create_app(settings=cloud_settings, enable_background_ticks=False)
+    with TestClient(app) as client:
+        ok_resp = client.get("/api/v1/experiment/report")
+        assert ok_resp.status_code == 200
+        assert ok_resp.headers.get("cache-control") == "no-store"
+        body = ok_resp.json()
+        assert body["available"] is True
+        assert body["source"] == "vercel_blob"
+
+        bad_resp = client.get("/api/v1/experiment/report?report_date=bad-date")
+        assert bad_resp.status_code == 422
+
+        blob_memory.clear()
+        empty_resp = client.get("/api/v1/experiment/report?report_date=2099-01-01")
+        assert empty_resp.status_code == 200
+        assert empty_resp.json()["available"] is False

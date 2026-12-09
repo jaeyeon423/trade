@@ -335,3 +335,122 @@ export interface LiveSnapshotMessage {
   bot: BotStatus;
   risk: RiskStatus;
 }
+
+export type DashboardTab = "report" | "terminal" | "backtest";
+
+export interface ReportAccountOverview {
+  account_label: string;
+  total_equity: number;
+  cash: number;
+  invested_value: number;
+  unrealized_pnl: number;
+  daily_return_pct: number;
+  cumulative_return_pct: number;
+  benchmark_cum_return_pct: number;
+  alpha_pct: number;
+  mdd_pct: number;
+  positions: Position[];
+}
+
+export interface ReportStrategySummary {
+  strategy: string;
+  strategy_label: string;
+  learning_window_days: number;
+  news_buy_threshold: number;
+  news_sell_threshold: number;
+  news_weight: number;
+  flow_weight: number;
+  global_weight: number;
+  price_weight: number;
+  stop_loss_atr_mult: number;
+  trailing_stop_atr_mult: number;
+  target_volatility_pct: number;
+  use_regime_filter: boolean;
+  use_global_intel: boolean;
+  use_investor_flow: boolean;
+}
+
+export interface SymbolEvaluationSummary {
+  symbol: string;
+  name: string;
+  price: number;
+  action: string;
+  signal: number;
+  composite_score: number;
+  symbol_news_score: number;
+  symbol_news_bias: string;
+  top_headline: string;
+  flow_score: number | null;
+  flow_summary: string;
+  detail: string;
+}
+
+export interface TradeActionLog {
+  timestamp: string;
+  date: string;
+  symbol: string;
+  symbol_name: string;
+  action: string;
+  quantity: number;
+  price: number;
+  order_id: string;
+  detail: string;
+}
+
+export interface DailySnapshot {
+  date: string;
+  day_number: number;
+  strategy: string;
+  total_equity: number;
+  cash: number;
+  unrealized_pnl: number;
+  daily_return_pct: number;
+  cumulative_return_pct: number;
+  benchmark_cum_return_pct: number;
+  alpha_pct: number;
+  mdd_pct: number;
+  open_positions_count: number;
+  trades_today: number;
+}
+
+export interface TuningRecord {
+  date: string;
+  action: "KEEP" | "TUNE_PARAMS" | "SWITCH_STRATEGY" | "DEFENSE_TIGHTEN";
+  previous_strategy: string;
+  new_strategy: string;
+  changes: Record<string, { from: unknown; to: unknown }>;
+  reason: string;
+  evidence_oos_sharpe: number;
+  evidence_overfit_risk: string;
+}
+
+export interface PublishedReportSnapshot {
+  available: true;
+  source: "vercel_blob" | "local_disk" | "empty";
+  experiment_id: string;
+  published_at: string;
+  report_date: string;
+  day_number: number;
+  total_days: number;
+  start_date: string;
+  end_date: string;
+  last_session_type: "trade" | "review" | "publish";
+  account: ReportAccountOverview;
+  strategy: ReportStrategySummary;
+  global_intel: GlobalIntelSnapshot;
+  symbol_evaluations: SymbolEvaluationSummary[];
+  today_actions: TradeActionLog[];
+  recent_orders: TradeActionLog[];
+  daily_snapshots: DailySnapshot[];
+  tuning_history: TuningRecord[];
+  available_dates: string[];
+  report_markdown: string;
+}
+
+export interface EmptyReportResponse {
+  available: false;
+  source: "empty";
+  message: string;
+}
+
+export type ExperimentReportResponse = PublishedReportSnapshot | EmptyReportResponse;

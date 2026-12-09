@@ -1,6 +1,8 @@
 "use client";
 
-import { Activity, AlertOctagon, Bot, ShieldCheck, TrendingUp } from "lucide-react";
+import { Activity, AlertOctagon, Bot, FileText, ShieldCheck, TrendingUp } from "lucide-react";
+
+import type { DashboardTab } from "@/lib/types";
 
 interface StatusHeaderProps {
   brokerMode: string;
@@ -8,9 +10,9 @@ interface StatusHeaderProps {
   wsConnected: boolean;
   killSwitchActive: boolean;
   botRunning: boolean;
-  activeTab: "terminal" | "backtest";
+  activeTab: DashboardTab;
   actionPending?: boolean;
-  onSelectTab: (tab: "terminal" | "backtest") => void;
+  onSelectTab: (tab: DashboardTab) => void;
   onToggleKillSwitch: () => void;
   onToggleBot: () => void;
 }
@@ -70,6 +72,19 @@ export function StatusHeader({
         </div>
 
         <nav className="flex items-center gap-2" aria-label="대시보드 메뉴">
+          <button
+            type="button"
+            aria-current={activeTab === "report" ? "page" : undefined}
+            onClick={() => onSelectTab("report")}
+            className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+              activeTab === "report"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <FileText className="mr-1.5 inline h-4 w-4" aria-hidden="true" />
+            일일 운용 리포트
+          </button>
           <button
             type="button"
             aria-current={activeTab === "terminal" ? "page" : undefined}

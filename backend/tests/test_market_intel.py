@@ -294,6 +294,8 @@ async def test_experiment_trade_blocks_buys_and_exits_losing_positions_on_risk_o
         broker_mode="paper",
         kiwoom_env="mock",
         live_trading_enabled=False,
+        blob_read_write_token="",
+        blob_store_id="",
         initial_paper_cash=100_000_000.0,
         max_single_order_krw=10_000_000.0,
         max_daily_loss_pct=5.0,

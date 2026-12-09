@@ -5,6 +5,7 @@ import type {
   BotStartPayload,
   BotStatus,
   Candle,
+  ExperimentReportResponse,
   GlobalIntelSnapshot,
   HealthResponse,
   OrderRecord,
@@ -152,6 +153,13 @@ export const tradingApi = {
     apiRequest<RiskStatus>("/api/v1/risk/status", { signal }),
   getMarketIntel: (signal?: AbortSignal) =>
     apiRequest<GlobalIntelSnapshot>("/api/v1/market-intel", { signal }),
+  getExperimentReport: (reportDate?: string, signal?: AbortSignal) =>
+    apiRequest<ExperimentReportResponse>(
+      reportDate
+        ? `/api/v1/experiment/report?report_date=${encodeURIComponent(reportDate)}`
+        : "/api/v1/experiment/report",
+      { signal }
+    ),
   toggleKillSwitch: (active: boolean, reason: string) =>
     apiRequest<RiskStatus>("/api/v1/risk/kill-switch", {
       method: "POST",

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AccountOverview } from "@/components/AccountOverview";
 import { BacktestPanel } from "@/components/BacktestPanel";
+import { DailyReportDashboard } from "@/components/DailyReportDashboard";
 import { GlobalIntelCard } from "@/components/GlobalIntelCard";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
@@ -13,6 +14,7 @@ import type {
   BacktestResult,
   Candle,
   GlobalIntelSnapshot,
+  PublishedReportSnapshot,
   StrategyCompareResult,
   SymbolInfo,
   WalkForwardResult,
@@ -425,5 +427,137 @@ describe("BacktestPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /SK하이닉스/i }));
     expect(onSelectSymbol).toHaveBeenCalledWith("000660");
+  });
+
+  it("renders DailyReportDashboard with mocked account, evaluations, date switcher, and markdown", () => {
+    const sampleReport: PublishedReportSnapshot = {
+      available: true,
+      source: "vercel_blob",
+      experiment_id: "mock-30d",
+      published_at: "2026-12-10T06:45:00Z",
+      report_date: "2026-12-10",
+      day_number: 1,
+      total_days: 30,
+      start_date: "2026-12-10",
+      end_date: "2027-01-09",
+      last_session_type: "review",
+      account: {
+        account_label: "키움 모의투자 (KIWOOM_ENV=mock)",
+        total_equity: 100_000_000,
+        cash: 100_000_000,
+        invested_value: 0,
+        unrealized_pnl: 0,
+        daily_return_pct: 0.0,
+        cumulative_return_pct: 0.0,
+        benchmark_cum_return_pct: 0.0,
+        alpha_pct: 0.0,
+        mdd_pct: 0.0,
+        positions: [],
+      },
+      strategy: {
+        strategy: "news_catalyst",
+        strategy_label: "최신 뉴스·수급 주도형",
+        learning_window_days: 60,
+        news_buy_threshold: 0.22,
+        news_sell_threshold: -0.22,
+        news_weight: 0.4,
+        flow_weight: 0.25,
+        global_weight: 0.2,
+        price_weight: 0.15,
+        stop_loss_atr_mult: 2.0,
+        trailing_stop_atr_mult: 2.5,
+        target_volatility_pct: 15.0,
+        use_regime_filter: true,
+        use_global_intel: true,
+        use_investor_flow: true,
+      },
+      global_intel: {
+        fetched_at: "2026-12-10T06:45:00Z",
+        macro_indicators: [],
+        headlines: [],
+        macro_score: 0.12,
+        news_score: -0.39,
+        sector_scores: { semiconductor: -0.4 },
+        combined_score: -0.11,
+        regime: "CAUTION",
+        buy_size_multiplier: 0.5,
+        tighten_stops: true,
+        risk_off_reasons: ["VIX 변동성 경계(20.7)"],
+        degraded: false,
+      },
+      symbol_evaluations: [
+        {
+          symbol: "000660",
+          name: "SK하이닉스",
+          price: 1_229_000,
+          action: "SELL_WATCH",
+          signal: -1,
+          composite_score: -0.28,
+          symbol_news_score: 0.03,
+          symbol_news_bias: "NEUTRAL",
+          top_headline: "노무라 목표가 철회 및 수출규제 경계",
+          flow_score: -0.8,
+          flow_summary: "외국인 3일 -1,510,067 / 기관 3일 -858,566 (동반 순매도)",
+          detail: "종합 -0.28",
+        },
+      ],
+      today_actions: [],
+      recent_orders: [],
+      daily_snapshots: [
+        {
+          date: "2026-12-10",
+          day_number: 1,
+          strategy: "news_catalyst",
+          total_equity: 100_000_000,
+          cash: 100_000_000,
+          unrealized_pnl: 0,
+          daily_return_pct: 0.0,
+          cumulative_return_pct: 0.0,
+          benchmark_cum_return_pct: 0.0,
+          alpha_pct: 0.0,
+          mdd_pct: 0.0,
+          open_positions_count: 0,
+          trades_today: 0,
+        },
+      ],
+      tuning_history: [
+        {
+          date: "2026-12-10",
+          action: "KEEP",
+          previous_strategy: "news_catalyst",
+          new_strategy: "news_catalyst",
+          changes: {},
+          reason: "최신 뉴스·수급 주도형 유지",
+          evidence_oos_sharpe: -0.5,
+          evidence_overfit_risk: "MODERATE",
+        },
+      ],
+      available_dates: ["2026-12-10"],
+      report_markdown: "# 일일 보고서 원문 테스트",
+    };
+
+    const onSelectDate = vi.fn();
+    render(
+      <DailyReportDashboard
+        report={sampleReport}
+        loading={false}
+        selectedDate="2026-12-10"
+        onSelectDate={onSelectDate}
+        onRefresh={vi.fn()}
+      />
+    );
+
+    expect(screen.getAllByText("100,000,000원").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Vercel Private Blob 동기화/i)).toBeInTheDocument();
+    expect(screen.getByText("1,229,000원")).toBeInTheDocument();
+    expect(screen.getByText(/동반 순매도/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /일일 보고서 원문 보기/i }));
+    expect(screen.getByText("# 일일 보고서 원문 테스트")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("보고서 날짜 선택"), {
+      target: { value: "2026-12-10" },
+    });
+    expect(onSelectDate).toHaveBeenCalledWith("2026-12-10");
   });
 });

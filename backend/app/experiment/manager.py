@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -25,9 +25,14 @@ from app.experiment.models import (
     DailySnapshot,
     ExperimentConfig,
     ExperimentState,
+    PublishedReportSnapshot,
+    ReportAccountOverview,
+    ReportStrategySummary,
+    SymbolEvaluationSummary,
     TradeActionLog,
     TuningRecord,
 )
+from app.experiment.report_store import ReportBlobStore
 from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow
 from app.market_intel.service import GlobalMarketIntelService, evaluate_symbol_intel
 from app.models.schemas import (
@@ -112,11 +117,15 @@ class MockExperimentManager:
         base_dir: Path | None = None,
         broker: BrokerClient | None = None,
         intel_service: GlobalMarketIntelService | None = None,
+        report_store: ReportBlobStore | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.base_dir = base_dir or DEFAULT_EXPERIMENT_DIR
         self._injected_broker = broker
         self.intel_service = intel_service or GlobalMarketIntelService()
+        self.report_store = report_store or ReportBlobStore(
+            self.settings, local_dir=self.base_dir
+        )
 
     @property
     def config_path(self) -> Path:
@@ -262,6 +271,10 @@ class MockExperimentManager:
             if account.total_equity > state.peak_equity:
                 state.peak_equity = account.total_equity
 
+            frames_map: dict[str, pd.DataFrame] = {}
+            flows_map: dict[str, InvestorFlow] = {}
+            prices_map: dict[str, float] = {}
+
             for symbol in config.symbols:
                 try:
                     candles = await broker.get_daily_candles(symbol, days=240)
@@ -280,10 +293,12 @@ class MockExperimentManager:
                     continue
 
                 df = pd.DataFrame([c.model_dump() for c in candles])
+                frames_map[symbol] = df
                 state.benchmark_base_prices.setdefault(symbol, float(candles[-1].close))
                 ref_price = await self._resolve_ref_price(
                     broker, symbol, float(candles[-1].close)
                 )
+                prices_map[symbol] = ref_price
 
                 held = next((p for p in account.positions if p.symbol == symbol), None)
                 flow: InvestorFlow | None = None
@@ -293,6 +308,8 @@ class MockExperimentManager:
                     and isinstance(broker, KiwoomRestClient)
                 ):
                     flow = await broker.get_investor_flow(symbol)
+                    if flow is not None:
+                        flows_map[symbol] = flow
 
                 decision = (
                     evaluate_symbol_intel(
@@ -621,10 +638,24 @@ class MockExperimentManager:
                             log_entry.detail = f"{log_entry.detail} · {live_detail}"
                     session_logs.append(log_entry)
 
+            publish_result: dict[str, Any] | None = None
             if not dry_run:
                 state.trade_logs.extend(session_logs)
                 state.trade_logs = state.trade_logs[-500:]
                 self.save_state(state)
+                pub_snap = self._compose_published_snapshot(
+                    today=today,
+                    session_type="trade",
+                    config=config,
+                    state=state,
+                    account=account,
+                    intel=intel,
+                    frames=frames_map,
+                    flows=flows_map,
+                    ref_prices=prices_map,
+                    today_actions=session_logs,
+                )
+                publish_result = await self.report_store.publish_snapshot(pub_snap)
 
             return {
                 "status": "DRY_RUN" if dry_run else "EXECUTED",
@@ -644,6 +675,7 @@ class MockExperimentManager:
                     "symbol_news": {k: v.model_dump() for k, v in intel.symbol_news.items()},
                 },
                 "actions": [log.model_dump() for log in session_logs],
+                "publish": publish_result,
             }
         finally:
             if should_close and isinstance(broker, KiwoomRestClient):
@@ -1102,6 +1134,7 @@ class MockExperimentManager:
 
             frames: dict[str, pd.DataFrame] = {}
             flows: dict[str, InvestorFlow] = {}
+            ref_prices: dict[str, float] = {}
             bm_returns: list[float] = []
             for sym in config.symbols:
                 try:
@@ -1113,9 +1146,11 @@ class MockExperimentManager:
                 df = pd.DataFrame([c.model_dump() for c in candles])
                 frames[sym] = df
                 latest_close = float(candles[-1].close)
+                ref_price = await self._resolve_ref_price(broker, sym, latest_close)
+                ref_prices[sym] = ref_price
                 base_p = state.benchmark_base_prices.setdefault(sym, latest_close)
                 if base_p > 0:
-                    bm_returns.append((latest_close / base_p - 1.0) * 100.0)
+                    bm_returns.append((ref_price / base_p - 1.0) * 100.0)
                 if (
                     config.use_global_intel
                     and config.use_investor_flow
@@ -1267,6 +1302,23 @@ class MockExperimentManager:
             _atomic_write_text(report_path, report_md)
             self._upsert_changelog(snapshot, tuning)
 
+            today_actions = [log for log in state.trade_logs if log.date == today]
+            pub_snap = self._compose_published_snapshot(
+                today=today,
+                session_type="review",
+                config=config,
+                state=state,
+                account=account,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+                snapshot=snapshot,
+                report_markdown=report_md,
+            )
+            publish_res = await self.report_store.publish_snapshot(pub_snap)
+
             return {
                 "status": "REVIEWED",
                 "date": today,
@@ -1277,6 +1329,7 @@ class MockExperimentManager:
                 "global_intel": intel.model_dump(),
                 "investor_flows": {k: v.model_dump() for k, v in flows.items()},
                 "report_path": str(report_path),
+                "publish": publish_res,
             }
         finally:
             if should_close and isinstance(broker, KiwoomRestClient):
@@ -1476,6 +1529,278 @@ class MockExperimentManager:
             ]
         )
         return "\n".join(lines) + "\n"
+
+    def _build_symbol_evaluations(
+        self,
+        *,
+        config: ExperimentConfig,
+        intel: GlobalIntelSnapshot,
+        frames: dict[str, pd.DataFrame],
+        flows: dict[str, InvestorFlow],
+        ref_prices: dict[str, float],
+        today_actions: list[TradeActionLog],
+    ) -> list[SymbolEvaluationSummary]:
+        action_by_symbol: dict[str, TradeActionLog] = {}
+        for log in today_actions:
+            action_by_symbol[log.symbol] = log
+
+        news_strat = NewsCatalystStrategy(
+            short_window=config.short_window,
+            long_window=config.long_window,
+            buy_threshold=config.news_buy_threshold,
+            sell_threshold=config.news_sell_threshold,
+            news_weight=config.news_weight,
+            flow_weight=config.flow_weight,
+            global_weight=config.global_weight,
+            price_weight=config.price_weight,
+        )
+        evaluations: list[SymbolEvaluationSummary] = []
+        for sym in config.symbols:
+            df = frames.get(sym)
+            flow = flows.get(sym)
+            sym_news = intel.symbol_news.get(sym)
+            fallback_px = float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0
+            price = ref_prices.get(sym, fallback_px)
+
+            composite_score = 0.0
+            signal = 0
+            eval_detail = ""
+            if df is not None and not df.empty:
+                signal, composite_score, eval_detail = news_strat.evaluate_live_signal(
+                    df, intel, sym, flow=flow
+                )
+
+            logged = action_by_symbol.get(sym)
+            if logged is not None:
+                action_label = logged.action
+                detail = logged.detail or eval_detail
+            elif signal > 0:
+                action_label = "BUY_READY"
+                detail = eval_detail
+            elif signal < 0:
+                action_label = "SELL_WATCH"
+                detail = eval_detail
+            else:
+                action_label = "HOLD"
+                detail = eval_detail
+
+            evaluations.append(
+                SymbolEvaluationSummary(
+                    symbol=sym,
+                    name=KOSPI8_NAME_MAP.get(sym, sym),
+                    price=round(price, 2),
+                    action=action_label,
+                    signal=signal,
+                    composite_score=composite_score,
+                    symbol_news_score=sym_news.sentiment_score if sym_news else 0.0,
+                    symbol_news_bias=sym_news.bias if sym_news else "NEUTRAL",
+                    top_headline=sym_news.top_headline if sym_news else "",
+                    flow_score=flow.flow_score if flow else None,
+                    flow_summary=flow.summary if flow else "",
+                    detail=detail,
+                )
+            )
+        return evaluations
+
+    def _compose_published_snapshot(
+        self,
+        *,
+        today: str,
+        session_type: Literal["trade", "review", "publish"],
+        config: ExperimentConfig,
+        state: ExperimentState,
+        account: AccountSummary,
+        intel: GlobalIntelSnapshot,
+        frames: dict[str, pd.DataFrame],
+        flows: dict[str, InvestorFlow],
+        ref_prices: dict[str, float],
+        today_actions: list[TradeActionLog],
+        snapshot: DailySnapshot | None = None,
+        report_markdown: str | None = None,
+    ) -> PublishedReportSnapshot:
+        if snapshot is not None:
+            daily_ret = snapshot.daily_return_pct
+            cum_ret = snapshot.cumulative_return_pct
+            bm_cum = snapshot.benchmark_cum_return_pct
+            alpha = snapshot.alpha_pct
+            mdd = snapshot.mdd_pct
+        else:
+            prior = [s for s in state.daily_snapshots if s.date < today]
+            prev_eq = (
+                prior[-1].total_equity
+                if prior
+                else (state.initial_equity or account.total_equity)
+            )
+            daily_ret = (
+                ((account.total_equity - prev_eq) / prev_eq * 100.0) if prev_eq > 0 else 0.0
+            )
+            base_eq = state.initial_equity or account.total_equity
+            cum_ret = (
+                ((account.total_equity - base_eq) / base_eq * 100.0) if base_eq > 0 else 0.0
+            )
+            bm_vals: list[float] = []
+            for sym, base_p in state.benchmark_base_prices.items():
+                px = ref_prices.get(sym, 0.0)
+                if base_p > 0 and px > 0:
+                    bm_vals.append((px / base_p - 1.0) * 100.0)
+            bm_cum = sum(bm_vals) / len(bm_vals) if bm_vals else 0.0
+            alpha = cum_ret - bm_cum
+            peak = max(state.peak_equity, account.total_equity)
+            mdd = ((peak - account.total_equity) / peak * 100.0) if peak > 0 else 0.0
+
+        invested = round(sum(p.market_value for p in account.positions), 2)
+        account_overview = ReportAccountOverview(
+            account_label="키움 모의투자 (KIWOOM_ENV=mock)",
+            total_equity=round(account.total_equity, 2),
+            cash=round(account.cash, 2),
+            invested_value=invested,
+            unrealized_pnl=round(account.unrealized_pnl, 2),
+            daily_return_pct=round(daily_ret, 2),
+            cumulative_return_pct=round(cum_ret, 2),
+            benchmark_cum_return_pct=round(bm_cum, 2),
+            alpha_pct=round(alpha, 2),
+            mdd_pct=round(mdd, 2),
+            positions=list(account.positions),
+        )
+        strategy_summary = ReportStrategySummary(
+            strategy=config.strategy.value,
+            strategy_label=STRATEGY_LABELS.get(config.strategy, config.strategy.value),
+            learning_window_days=config.learning_window_days,
+            news_buy_threshold=config.news_buy_threshold,
+            news_sell_threshold=config.news_sell_threshold,
+            news_weight=config.news_weight,
+            flow_weight=config.flow_weight,
+            global_weight=config.global_weight,
+            price_weight=config.price_weight,
+            stop_loss_atr_mult=config.stop_loss_atr_mult,
+            trailing_stop_atr_mult=config.trailing_stop_atr_mult,
+            target_volatility_pct=config.target_volatility_pct,
+            use_regime_filter=config.use_regime_filter,
+            use_global_intel=config.use_global_intel,
+            use_investor_flow=config.use_investor_flow,
+        )
+        evaluations = self._build_symbol_evaluations(
+            config=config,
+            intel=intel,
+            frames=frames,
+            flows=flows,
+            ref_prices=ref_prices,
+            today_actions=today_actions,
+        )
+        order_actions = {
+            "ORDER_BUY",
+            "ORDER_SELL",
+            "STOP_LOSS",
+            "TRAILING_STOP",
+            "INTEL_RISK_EXIT",
+            "INTEL_BLOCKED",
+            "REGIME_BLOCKED",
+            "BLOCKED",
+        }
+        recent_orders = [
+            log for log in reversed(state.trade_logs) if log.action in order_actions
+        ][:30]
+        available_dates = sorted(
+            {s.date for s in state.daily_snapshots} | {today}, reverse=True
+        )
+        md_text = report_markdown
+        if md_text is None:
+            md_path = self.reports_dir / f"{today}.md"
+            if md_path.exists():
+                md_text = md_path.read_text(encoding="utf-8")
+            else:
+                md_text = ""
+
+        return PublishedReportSnapshot(
+            available=True,
+            source="local_disk",
+            experiment_id=config.experiment_id,
+            published_at=datetime.now(tz=UTC).isoformat(),
+            report_date=today,
+            day_number=self._day_number(config, today),
+            total_days=30,
+            start_date=config.start_date,
+            end_date=config.end_date,
+            last_session_type=session_type,
+            account=account_overview,
+            strategy=strategy_summary,
+            global_intel=intel,
+            symbol_evaluations=evaluations,
+            today_actions=list(today_actions),
+            recent_orders=recent_orders,
+            daily_snapshots=list(state.daily_snapshots),
+            tuning_history=list(state.tuning_history),
+            available_dates=available_dates,
+            report_markdown=md_text,
+        )
+
+    async def publish_latest_snapshot(
+        self, *, now_kst: datetime | None = None
+    ) -> dict[str, Any]:
+        """Collect current live mock state/intel and publish report snapshot."""
+        assert_mock_only(self.settings)
+        now = (now_kst or datetime.now(tz=KST)).astimezone(KST)
+        today = now.date().isoformat()
+        config = self.load_or_init_config(now)
+        state = self.load_state()
+        broker, should_close = self._create_broker()
+
+        try:
+            intel = (
+                await self.intel_service.get_snapshot()
+                if config.use_global_intel
+                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
+            )
+            account = await broker.get_account_summary()
+            frames: dict[str, pd.DataFrame] = {}
+            flows: dict[str, InvestorFlow] = {}
+            ref_prices: dict[str, float] = {}
+            for sym in config.symbols:
+                try:
+                    candles = await broker.get_daily_candles(sym, days=240)
+                except BrokerError:
+                    continue
+                if not candles:
+                    continue
+                frames[sym] = pd.DataFrame([c.model_dump() for c in candles])
+                ref_prices[sym] = await self._resolve_ref_price(
+                    broker, sym, float(candles[-1].close)
+                )
+                if (
+                    config.use_global_intel
+                    and config.use_investor_flow
+                    and isinstance(broker, KiwoomRestClient)
+                ):
+                    flow = await broker.get_investor_flow(sym)
+                    if flow is not None:
+                        flows[sym] = flow
+
+            today_actions = [log for log in state.trade_logs if log.date == today]
+            snap = next(
+                (s for s in reversed(state.daily_snapshots) if s.date == today), None
+            )
+            pub_snap = self._compose_published_snapshot(
+                today=today,
+                session_type="publish",
+                config=config,
+                state=state,
+                account=account,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+                snapshot=snap,
+            )
+            publish_res = await self.report_store.publish_snapshot(pub_snap)
+            return {
+                "status": "PUBLISHED",
+                "date": today,
+                "publish": publish_res,
+            }
+        finally:
+            if should_close and isinstance(broker, KiwoomRestClient):
+                await broker.aclose()
 
     async def get_market_intel_snapshot(self) -> dict[str, Any]:
         """Fetch global macro, foreign headlines, and optional 8-stock Kiwoom flows."""

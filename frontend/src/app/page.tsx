@@ -5,6 +5,7 @@ import { RefreshCw } from "lucide-react";
 
 import { AccountOverview } from "@/components/AccountOverview";
 import { BacktestPanel, type AppliedBotConfig } from "@/components/BacktestPanel";
+import { DailyReportDashboard } from "@/components/DailyReportDashboard";
 import { GlobalIntelCard } from "@/components/GlobalIntelCard";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
@@ -16,6 +17,8 @@ import type {
   BacktestResult,
   BotStatus,
   Candle,
+  DashboardTab,
+  ExperimentReportResponse,
   GlobalIntelSnapshot,
   HealthResponse,
   LiveSnapshotMessage,
@@ -49,7 +52,7 @@ function generateClientOrderId(): string {
 }
 
 export default function DashboardPage() {
-  const [activeTab, setActiveTab] = useState<"terminal" | "backtest">("terminal");
+  const [activeTab, setActiveTab] = useState<DashboardTab>("report");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [symbols, setSymbols] = useState<SymbolInfo[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState("005930");
@@ -73,6 +76,9 @@ export default function DashboardPage() {
   const [botTargetVol, setBotTargetVol] = useState(15);
   const [botGlobalIntel, setBotGlobalIntel] = useState(true);
   const [marketIntel, setMarketIntel] = useState<GlobalIntelSnapshot | null>(null);
+  const [experimentReport, setExperimentReport] = useState<ExperimentReportResponse | null>(null);
+  const [reportLoading, setReportLoading] = useState(true);
+  const [selectedReportDate, setSelectedReportDate] = useState("");
 
   const selectedSymbolRef = useRef(selectedSymbol);
   selectedSymbolRef.current = selectedSymbol;
@@ -110,6 +116,28 @@ export default function DashboardPage() {
       );
     }
   }, []);
+
+  const loadReport = useCallback(
+    async (reportDate: string, signal?: AbortSignal) => {
+      setReportLoading(true);
+      try {
+        const res = await tradingApi.getExperimentReport(reportDate || undefined, signal);
+        if (signal?.aborted) return;
+        setExperimentReport(res);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      } finally {
+        if (!signal?.aborted) setReportLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadReport(selectedReportDate, controller.signal);
+    return () => controller.abort();
+  }, [loadReport, selectedReportDate]);
 
   // Load REST state & chart when selectedSymbol changes (with AbortController)
   useEffect(() => {
@@ -388,7 +416,15 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {activeTab === "terminal" ? (
+        {activeTab === "report" ? (
+          <DailyReportDashboard
+            report={experimentReport}
+            loading={reportLoading}
+            selectedDate={selectedReportDate}
+            onSelectDate={setSelectedReportDate}
+            onRefresh={() => void loadReport(selectedReportDate)}
+          />
+        ) : activeTab === "terminal" ? (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <div className="space-y-5 lg:col-span-8">
               <GlobalIntelCard

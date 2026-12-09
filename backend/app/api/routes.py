@@ -8,13 +8,24 @@ import secrets
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    status,
+)
 
 from app.broker.base import BrokerError, OrderNotFoundError
 from app.broker.kiwoom_rest import KiwoomRestClient
 from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError
 from app.experiment.manager import MockExperimentManager
+from app.experiment.report_store import ReportBlobStore
 from app.market_intel.models import GlobalIntelSnapshot
 from app.models.schemas import (
     AccountSummary,
@@ -351,6 +362,27 @@ async def experiment_status(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     return MockExperimentManager(settings=container.settings).get_status()
+
+
+@router.get(
+    "/experiment/report",
+    dependencies=[Depends(require_api_auth)],
+)
+async def experiment_report(
+    response: Response,
+    report_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    store = ReportBlobStore(container.settings)
+    snap = await store.load_snapshot(report_date=report_date)
+    if snap is None:
+        return {
+            "available": False,
+            "source": "empty",
+            "message": "아직 로컬에서 업로드된 일일 보고서가 없습니다.",
+        }
+    return snap.model_dump()
 
 
 @router.get(

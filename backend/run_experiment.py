@@ -27,6 +27,8 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         )
     if args.command == "review":
         return await manager.run_review_and_improve()
+    if args.command == "publish":
+        return await manager.publish_latest_snapshot()
     if args.command == "intel":
         return await manager.get_market_intel_snapshot()
     return manager.get_status()
@@ -47,6 +49,7 @@ def main() -> int:
     )
 
     sub.add_parser("review", help="Run EOD review, Walk-Forward check, and guarded tuning")
+    sub.add_parser("publish", help="Publish latest report snapshot to Private Vercel Blob")
     sub.add_parser("intel", help="Inspect live global macro, foreign news, and Kiwoom flows")
     sub.add_parser("status", help="Inspect current 30-day experiment status")
 

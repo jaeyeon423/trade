@@ -6,7 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.models.schemas import StrategyName, utc_now_iso
+from app.market_intel.models import GlobalIntelSnapshot
+from app.models.schemas import Position, StrategyName, utc_now_iso
 
 KOSPI8_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("005930", "삼성전자"),
@@ -104,3 +105,73 @@ class ExperimentState(BaseModel):
     daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
     trade_logs: list[TradeActionLog] = Field(default_factory=list)
     tuning_history: list[TuningRecord] = Field(default_factory=list)
+
+
+class ReportAccountOverview(BaseModel):
+    account_label: str = "키움 모의투자 (KIWOOM_ENV=mock)"
+    total_equity: float = 0.0
+    cash: float = 0.0
+    invested_value: float = 0.0
+    unrealized_pnl: float = 0.0
+    daily_return_pct: float = 0.0
+    cumulative_return_pct: float = 0.0
+    benchmark_cum_return_pct: float = 0.0
+    alpha_pct: float = 0.0
+    mdd_pct: float = 0.0
+    positions: list[Position] = Field(default_factory=list)
+
+
+class ReportStrategySummary(BaseModel):
+    strategy: str
+    strategy_label: str
+    learning_window_days: int
+    news_buy_threshold: float
+    news_sell_threshold: float
+    news_weight: float
+    flow_weight: float
+    global_weight: float
+    price_weight: float
+    stop_loss_atr_mult: float
+    trailing_stop_atr_mult: float
+    target_volatility_pct: float
+    use_regime_filter: bool
+    use_global_intel: bool
+    use_investor_flow: bool
+
+
+class SymbolEvaluationSummary(BaseModel):
+    symbol: str
+    name: str
+    price: float
+    action: str
+    signal: int = 0
+    composite_score: float = 0.0
+    symbol_news_score: float = 0.0
+    symbol_news_bias: str = "NEUTRAL"
+    top_headline: str = ""
+    flow_score: float | None = None
+    flow_summary: str = ""
+    detail: str = ""
+
+
+class PublishedReportSnapshot(BaseModel):
+    available: bool = True
+    source: Literal["vercel_blob", "local_disk", "empty"] = "local_disk"
+    experiment_id: str = "mock-30d"
+    published_at: str = Field(default_factory=utc_now_iso)
+    report_date: str
+    day_number: int
+    total_days: int = 30
+    start_date: str
+    end_date: str
+    last_session_type: Literal["trade", "review", "publish"] = "review"
+    account: ReportAccountOverview
+    strategy: ReportStrategySummary
+    global_intel: GlobalIntelSnapshot
+    symbol_evaluations: list[SymbolEvaluationSummary] = Field(default_factory=list)
+    today_actions: list[TradeActionLog] = Field(default_factory=list)
+    recent_orders: list[TradeActionLog] = Field(default_factory=list)
+    daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
+    tuning_history: list[TuningRecord] = Field(default_factory=list)
+    available_dates: list[str] = Field(default_factory=list)
+    report_markdown: str = ""

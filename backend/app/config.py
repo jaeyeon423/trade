@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     kiwoom_secret_key: SecretStr = Field(default=SecretStr(""), repr=False)
     kiwoom_account_no: str = Field(default="1234567801")
     api_auth_token: SecretStr = Field(default=SecretStr(""), repr=False)
+    blob_read_write_token: SecretStr = Field(default=SecretStr(""), repr=False)
+    blob_store_id: str = Field(default="")
 
     initial_paper_cash: float = Field(default=50_000_000.0, gt=0, allow_inf_nan=False)
     max_single_order_krw: float = Field(default=5_000_000.0, gt=0, allow_inf_nan=False)
