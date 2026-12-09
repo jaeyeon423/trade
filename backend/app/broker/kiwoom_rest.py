@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.broker.base import BrokerClient, BrokerError
 from app.broker.rate_limiter import AsyncTokenBucketLimiter
-from app.config import Settings
+from app.config import LiveTradingDisabledError, Settings
 from app.models.schemas import (
     AccountSummary,
     Candle,
@@ -24,6 +28,8 @@ from app.models.schemas import (
     utc_now_iso,
 )
 
+KST = ZoneInfo("Asia/Seoul")
+
 DEFAULT_WATCHLIST: tuple[tuple[str, str, str], ...] = (
     ("005930", "삼성전자", "KOSPI"),
     ("000660", "SK하이닉스", "KOSPI"),
@@ -36,15 +42,6 @@ class KiwoomApiError(BrokerError):
     """Raised when Kiwoom REST API returns an HTTP or TR business error."""
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
-    if value is None or value == "":
-        return default
-    try:
-        return abs(float(str(value).replace(",", "").strip()))
-    except ValueError:
-        return default
-
-
 def _safe_signed_float(value: Any, default: float = 0.0) -> float:
     if value is None or value == "":
         return default
@@ -54,8 +51,19 @@ def _safe_signed_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _safe_abs_float(value: Any, default: float = 0.0) -> float:
+    return abs(_safe_signed_float(value, default))
+
+
 def _safe_int(value: Any, default: int = 0) -> int:
-    return int(round(_safe_float(value, float(default))))
+    return int(round(_safe_abs_float(value, float(default))))
+
+
+def _normalize_symbol(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("A") and len(text) == 7 and text[1:].isdigit():
+        return text[1:]
+    return text
 
 
 def _format_krx_date(raw: str) -> str:
@@ -75,16 +83,28 @@ class KiwoomRestClient(BrokerClient):
         rate_limiter: AsyncTokenBucketLimiter | None = None,
     ) -> None:
         settings.assert_kiwoom_allowed()
+        expected_base = settings.kiwoom_base_url
+        if http_client is not None:
+            parsed_host = (urlparse(str(http_client.base_url)).hostname or "").lower()
+            if parsed_host == "api.kiwoom.com" and not (
+                settings.kiwoom_env == "live" and settings.live_trading_enabled
+            ):
+                raise LiveTradingDisabledError(
+                    "Injected http_client targets api.kiwoom.com without dual-flag authorization."
+                )
+
         self._settings = settings
         self._owns_client = http_client is None
         self._http = http_client or httpx.AsyncClient(
-            base_url=settings.kiwoom_base_url,
+            base_url=expected_base,
             timeout=10.0,
         )
         self._limiter = rate_limiter or AsyncTokenBucketLimiter(rate=5, per_seconds=1.0)
+        self._token_lock = asyncio.Lock()
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
-        self._orders: list[OrderRecord] = []
+        self._orders: deque[OrderRecord] = deque(maxlen=200)
+        self._daily_start_equity_by_day: dict[str, float] = {}
         self._quotes: dict[str, QuoteTick] = {
             sym: QuoteTick(
                 symbol=sym,
@@ -101,71 +121,108 @@ class KiwoomRestClient(BrokerClient):
         if self._owns_client:
             await self._http.aclose()
 
-    async def _ensure_token(self) -> str:
-        now = datetime.now(tz=UTC)
-        if (
-            self._token is not None
-            and self._token_expires_at is not None
-            and now < self._token_expires_at - timedelta(minutes=5)
-        ):
+    def _is_token_fresh(self) -> bool:
+        if self._token is None or self._token_expires_at is None:
+            return False
+        return datetime.now(tz=UTC) < self._token_expires_at - timedelta(minutes=5)
+
+    async def _ensure_token(self, *, force_refresh: bool = False) -> str:
+        self._settings.assert_kiwoom_allowed()
+        if not force_refresh and self._is_token_fresh():
+            assert self._token is not None
             return self._token
 
-        self._settings.assert_kiwoom_allowed()
-        await self._limiter.acquire()
-        response = await self._http.post(
-            "/oauth2/token",
-            headers={"Content-Type": "application/json;charset=UTF-8"},
-            json={
-                "grant_type": "client_credentials",
-                "appkey": self._settings.kiwoom_app_key,
-                "secretkey": self._settings.kiwoom_secret_key,
-            },
-        )
-        if response.status_code >= 400:
-            raise KiwoomApiError(f"Kiwoom OAuth failed with HTTP {response.status_code}")
+        async with self._token_lock:
+            self._settings.assert_kiwoom_allowed()
+            if not force_refresh and self._is_token_fresh():
+                assert self._token is not None
+                return self._token
 
-        body = response.json()
-        token = body.get("token")
-        if not token:
-            raise KiwoomApiError("Kiwoom OAuth response did not include an access token")
-
-        expires_raw = str(body.get("expires_dt", ""))
-        expires_at = now + timedelta(hours=12)
-        if len(expires_raw) == 14 and expires_raw.isdigit():
+            await self._limiter.acquire()
             try:
-                parsed = datetime.strptime(expires_raw, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-                expires_at = parsed
-            except ValueError:
-                pass
+                response = await self._http.post(
+                    "/oauth2/token",
+                    headers={"Content-Type": "application/json;charset=UTF-8"},
+                    json={
+                        "grant_type": "client_credentials",
+                        "appkey": self._settings.kiwoom_app_key.get_secret_value(),
+                        "secretkey": self._settings.kiwoom_secret_key.get_secret_value(),
+                    },
+                )
+            except httpx.HTTPError as exc:
+                raise KiwoomApiError(f"Kiwoom OAuth network error: {exc}") from exc
 
-        self._token = str(token)
-        self._token_expires_at = expires_at
-        return self._token
+            if response.status_code >= 400:
+                raise KiwoomApiError(f"Kiwoom OAuth failed with HTTP {response.status_code}")
+
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise KiwoomApiError("Kiwoom OAuth returned invalid JSON") from exc
+
+            token = body.get("token")
+            if not token:
+                raise KiwoomApiError("Kiwoom OAuth response did not include an access token")
+
+            now_utc = datetime.now(tz=UTC)
+            expires_raw = str(body.get("expires_dt", ""))
+            expires_at = now_utc + timedelta(hours=12)
+            if len(expires_raw) == 14 and expires_raw.isdigit():
+                try:
+                    # Kiwoom timestamps are KST (Asia/Seoul)
+                    parsed_kst = datetime.strptime(expires_raw, "%Y%m%d%H%M%S").replace(
+                        tzinfo=KST
+                    )
+                    expires_at = parsed_kst.astimezone(UTC)
+                except ValueError:
+                    pass
+
+            self._token = str(token)
+            self._token_expires_at = expires_at
+            return self._token
 
     async def _post_tr(
         self, path: str, api_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        token = await self._ensure_token()
-        await self._limiter.acquire()
-        response = await self._http.post(
-            path,
-            headers={
-                "Content-Type": "application/json;charset=UTF-8",
-                "authorization": f"Bearer {token}",
-                "api-id": api_id,
-            },
-            json=payload,
-        )
-        if response.status_code >= 400:
-            raise KiwoomApiError(
-                f"Kiwoom TR {api_id} failed with HTTP {response.status_code}"
-            )
-        data = response.json()
-        return_code = data.get("return_code", 0)
-        if return_code not in (0, "0", None):
-            msg = data.get("return_msg", "Unknown TR error")
-            raise KiwoomApiError(f"Kiwoom TR {api_id} error ({return_code}): {msg}")
-        return data
+        self._settings.assert_kiwoom_allowed()
+        for attempt in range(2):
+            token = await self._ensure_token(force_refresh=(attempt == 1))
+            await self._limiter.acquire()
+            try:
+                response = await self._http.post(
+                    path,
+                    headers={
+                        "Content-Type": "application/json;charset=UTF-8",
+                        "authorization": f"Bearer {token}",
+                        "api-id": api_id,
+                    },
+                    json=payload,
+                )
+            except httpx.HTTPError as exc:
+                raise KiwoomApiError(f"Kiwoom TR {api_id} network error: {exc}") from exc
+
+            if response.status_code == 401 and attempt == 0:
+                self._token = None
+                self._token_expires_at = None
+                continue
+
+            if response.status_code >= 400:
+                raise KiwoomApiError(
+                    f"Kiwoom TR {api_id} failed with HTTP {response.status_code}"
+                )
+
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise KiwoomApiError(f"Kiwoom TR {api_id} returned invalid JSON") from exc
+
+            return_code = data.get("return_code", 0)
+            if return_code not in (0, "0", None):
+                msg = data.get("return_msg", "Unknown TR error")
+                raise KiwoomApiError(f"Kiwoom TR {api_id} error ({return_code}): {msg}")
+            return data
+
+        raise KiwoomApiError(f"Kiwoom TR {api_id} unauthorized after token refresh")
 
     async def get_account_summary(self) -> AccountSummary:
         data = await self._post_tr(
@@ -177,44 +234,55 @@ class KiwoomRestClient(BrokerClient):
                 "dmst_stex_tp": "KRX",
             },
         )
-        cash = _safe_float(data.get("dnca_tot_amt"))
-        total_equity = _safe_float(data.get("tot_evlt_amt"), default=cash)
-        unrealized_pnl = _safe_signed_float(data.get("tot_evlt_pl"))
+        cash = _safe_signed_float(data.get("dnca_tot_amt"))
         raw_positions = data.get("acnt_evlt_remn_indv_tot") or []
         positions: list[Position] = []
+        total_stock_value = 0.0
         for item in raw_positions:
             qty = _safe_int(item.get("rmnd_qty"))
             if qty <= 0:
                 continue
-            avg_price = _safe_float(item.get("pur_pric"))
-            cur_price = _safe_float(item.get("cur_prc"))
+            avg_price = _safe_abs_float(item.get("pur_pric"))
+            cur_price = _safe_abs_float(item.get("cur_prc"))
+            mkt_val = qty * cur_price
+            total_stock_value += mkt_val
             positions.append(
                 Position(
-                    symbol=str(item.get("stk_cd", "")).strip(),
+                    symbol=_normalize_symbol(item.get("stk_cd")),
                     name=str(item.get("stk_nm", "")).strip(),
                     quantity=qty,
                     avg_price=avg_price,
                     current_price=cur_price,
-                    market_value=qty * cur_price,
+                    market_value=round(mkt_val, 2),
                     unrealized_pnl=_safe_signed_float(item.get("evltv_prft")),
                     return_pct=_safe_signed_float(item.get("prft_rt")),
                 )
             )
-        daily_start = total_equity - unrealized_pnl if total_equity > 0 else cash
-        daily_pnl_pct = (unrealized_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+
+        raw_total = _safe_signed_float(data.get("tot_evlt_amt"), default=0.0)
+        total_equity = raw_total if raw_total > 0 else (cash + total_stock_value)
+        unrealized_pnl = _safe_signed_float(data.get("tot_evlt_pl"))
+
+        today_kst = datetime.now(tz=KST).date().isoformat()
+        if today_kst not in self._daily_start_equity_by_day:
+            self._daily_start_equity_by_day[today_kst] = total_equity
+        daily_start = self._daily_start_equity_by_day[today_kst]
+        daily_pnl = total_equity - daily_start
+        daily_pnl_pct = (daily_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+
         return AccountSummary(
             account_no=self._settings.kiwoom_account_no,
-            cash=cash,
-            total_equity=total_equity,
-            daily_start_equity=daily_start,
-            daily_pnl=unrealized_pnl,
+            cash=round(cash, 2),
+            total_equity=round(total_equity, 2),
+            daily_start_equity=round(daily_start, 2),
+            daily_pnl=round(daily_pnl, 2),
             daily_pnl_pct=round(daily_pnl_pct, 2),
-            unrealized_pnl=unrealized_pnl,
+            unrealized_pnl=round(unrealized_pnl, 2),
             positions=positions,
         )
 
     async def get_daily_candles(self, symbol: str, days: int = 90) -> list[Candle]:
-        base_dt = datetime.now(tz=UTC).strftime("%Y%m%d")
+        base_dt = datetime.now(tz=KST).strftime("%Y%m%d")
         data = await self._post_tr(
             "/api/dostk/chart",
             "ka10081",
@@ -228,10 +296,10 @@ class KiwoomRestClient(BrokerClient):
         candles = [
             Candle(
                 date=_format_krx_date(str(row.get("dt", ""))),
-                open=_safe_float(row.get("open_pric")),
-                high=_safe_float(row.get("high_pric")),
-                low=_safe_float(row.get("low_pric")),
-                close=_safe_float(row.get("cur_prc")),
+                open=_safe_abs_float(row.get("open_pric")),
+                high=_safe_abs_float(row.get("high_pric")),
+                low=_safe_abs_float(row.get("low_pric")),
+                close=_safe_abs_float(row.get("cur_prc")),
                 volume=_safe_int(row.get("trde_qty")),
             )
             for row in rows
@@ -244,10 +312,8 @@ class KiwoomRestClient(BrokerClient):
             prev_close = candles[-2].close if len(candles) >= 2 else latest.open
             change = latest.close - prev_close
             change_pct = (change / prev_close * 100.0) if prev_close > 0 else 0.0
-            name = self._quotes.get(
-                symbol,
-                QuoteTick(symbol=symbol, name=symbol, price=0, change=0, change_pct=0, volume=0),
-            ).name
+            existing = self._quotes.get(symbol)
+            name = existing.name if existing else symbol
             self._quotes[symbol] = QuoteTick(
                 symbol=symbol,
                 name=name,
@@ -258,6 +324,16 @@ class KiwoomRestClient(BrokerClient):
                 timestamp=utc_now_iso(),
             )
         return candles
+
+    async def get_reference_price(self, symbol: str) -> float:
+        """Return cached quote price or fetch recent daily close for MARKET validation."""
+        cached = self._quotes.get(symbol)
+        if cached is not None and cached.price > 0:
+            return cached.price
+        candles = await self.get_daily_candles(symbol, days=2)
+        if candles and candles[-1].close > 0:
+            return candles[-1].close
+        raise KiwoomApiError(f"Unable to resolve reference price for {symbol}")
 
     async def place_order(self, order: OrderRequest) -> OrderRecord:
         api_id = "kt10000" if order.side == OrderSide.BUY else "kt10001"
@@ -275,22 +351,15 @@ class KiwoomRestClient(BrokerClient):
                 "cond_uv": "",
             },
         )
-        ord_no = str(data.get("ord_no") or f"KWM-{len(self._orders) + 1:04d}")
+        ord_no = str(data.get("ord_no") or "").strip()
+        if not ord_no:
+            raise KiwoomApiError("Kiwoom order response missing ord_no")
+        existing_quote = self._quotes.get(order.symbol)
         record = OrderRecord(
             order_id=ord_no,
             client_order_id=order.client_order_id,
             symbol=order.symbol,
-            symbol_name=self._quotes.get(
-                order.symbol,
-                QuoteTick(
-                    symbol=order.symbol,
-                    name=order.symbol,
-                    price=0,
-                    change=0,
-                    change_pct=0,
-                    volume=0,
-                ),
-            ).name,
+            symbol_name=existing_quote.name if existing_quote else order.symbol,
             side=order.side,
             order_type=order.order_type,
             quantity=order.quantity,
@@ -299,7 +368,7 @@ class KiwoomRestClient(BrokerClient):
             status=OrderStatus.OPEN,
             message=str(data.get("return_msg", "Submitted to Kiwoom")),
         )
-        self._orders.insert(0, record)
+        self._orders.appendleft(record)
         return record
 
     async def cancel_order(
@@ -308,6 +377,10 @@ class KiwoomRestClient(BrokerClient):
         existing = next((o for o in self._orders if o.order_id == order_id), None)
         target_symbol = symbol or (existing.symbol if existing else "")
         target_qty = quantity or (existing.quantity if existing else 0)
+        if not target_symbol or target_qty <= 0:
+            raise KiwoomApiError(
+                f"Cannot cancel order {order_id} without known symbol and positive quantity"
+            )
         data = await self._post_tr(
             "/api/dostk/ordr",
             "kt10003",
@@ -325,14 +398,17 @@ class KiwoomRestClient(BrokerClient):
                     "message": str(data.get("return_msg", "Cancelled")),
                 }
             )
-            self._orders = [updated if o.order_id == order_id else o for o in self._orders]
+            self._orders = deque(
+                (updated if o.order_id == order_id else o for o in self._orders),
+                maxlen=200,
+            )
             return updated
         return OrderRecord(
             order_id=order_id,
-            symbol=target_symbol or "000000",
+            symbol=target_symbol,
             side=OrderSide.BUY,
             order_type=OrderType.LIMIT,
-            quantity=max(target_qty, 1),
+            quantity=target_qty,
             status=OrderStatus.CANCELLED,
             message=str(data.get("return_msg", "Cancelled")),
         )

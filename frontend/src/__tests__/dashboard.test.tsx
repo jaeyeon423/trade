@@ -1,12 +1,13 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { AccountOverview } from "@/components/AccountOverview";
 import { BacktestPanel } from "@/components/BacktestPanel";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
 import { formatKRW, formatSignedPct, isValidKrxSymbol } from "@/lib/format";
-import type { BacktestResult, Candle, SymbolInfo } from "@/lib/types";
+import type { AccountSummary, BacktestResult, Candle, SymbolInfo } from "@/lib/types";
 
 const SAMPLE_SYMBOLS: SymbolInfo[] = [
   {
@@ -76,13 +77,46 @@ const SAMPLE_CANDLES: Candle[] = [
 ];
 
 describe("Format utilities", () => {
-  it("formats KRW, signed percentages, and validates 6-digit KRX codes", () => {
+  it("formats KRW, signed percentages, handles NaN, and validates 6-digit KRX codes", () => {
     expect(formatKRW(50000000)).toBe("50,000,000원");
+    expect(formatKRW(Number.NaN)).toBe("-");
     expect(formatSignedPct(1.68)).toBe("+1.68%");
     expect(formatSignedPct(-0.78)).toBe("-0.78%");
     expect(isValidKrxSymbol("005930")).toBe(true);
     expect(isValidKrxSymbol("5930")).toBe(false);
     expect(isValidKrxSymbol("AAPL")).toBe(false);
+  });
+});
+
+describe("AccountOverview", () => {
+  it("renders holdings and selects symbol via keyboard-accessible button", () => {
+    const onSelectSymbol = vi.fn();
+    const account: AccountSummary = {
+      account_no: "PAPER-KRX-01",
+      cash: 40_000_000,
+      total_equity: 47_250_000,
+      daily_start_equity: 47_000_000,
+      daily_pnl: 250_000,
+      daily_pnl_pct: 0.53,
+      unrealized_pnl: 250_000,
+      positions: [
+        {
+          symbol: "005930",
+          name: "삼성전자",
+          quantity: 100,
+          avg_price: 70_000,
+          current_price: 72_500,
+          market_value: 7_250_000,
+          unrealized_pnl: 250_000,
+          return_pct: 3.57,
+        },
+      ],
+    };
+
+    render(<AccountOverview account={account} onSelectSymbol={onSelectSymbol} />);
+    const symbolBtn = screen.getByRole("button", { name: /삼성전자/i });
+    fireEvent.click(symbolBtn);
+    expect(onSelectSymbol).toHaveBeenCalledWith("005930");
   });
 });
 

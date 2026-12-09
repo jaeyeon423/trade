@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_router
@@ -20,19 +22,23 @@ from app.config import Settings
 from app.engine.auto_trader import AutoTrader
 from app.risk.manager import RiskManager
 
+logger = logging.getLogger(__name__)
+MAX_WS_CLIENTS = 32
+
 
 class AppContainer:
     """Holds shared stateful trading services for a FastAPI app instance."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.order_lock = asyncio.Lock()
         self.broker: BrokerClient = self._create_broker(settings)
         self.risk = RiskManager(
             max_single_order_krw=settings.max_single_order_krw,
             max_daily_loss_pct=settings.max_daily_loss_pct,
             max_position_weight_pct=settings.max_position_weight_pct,
         )
-        self.auto_trader = AutoTrader(self.broker, self.risk)
+        self.auto_trader = AutoTrader(self.broker, self.risk, order_lock=self.order_lock)
         self.backtester = BacktestEngine()
         self.ws_clients: set[WebSocket] = set()
 
@@ -42,7 +48,7 @@ class AppContainer:
             return KiwoomRestClient(settings=settings)
         return PaperBroker(
             initial_cash=settings.initial_paper_cash,
-            account_no=settings.kiwoom_account_no,
+            account_no="PAPER-KRX-01",
         )
 
     async def build_snapshot(self, event_type: str = "snapshot") -> dict[str, Any]:
@@ -56,17 +62,39 @@ class AppContainer:
         }
 
     async def broadcast_snapshot(self, event_type: str = "snapshot") -> None:
-        if not self.ws_clients:
+        clients = list(self.ws_clients)
+        if not clients:
             return
         payload = await self.build_snapshot(event_type=event_type)
-        stale: list[WebSocket] = []
-        for ws in list(self.ws_clients):
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_json(payload), timeout=2.0)
+                return None
             except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self.ws_clients.discard(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in clients), return_exceptions=False)
+        for stale in results:
+            if stale is not None:
+                self.ws_clients.discard(stale)
+
+
+def _is_ws_origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
+    origin = websocket.headers.get("origin")
+    if origin is None:
+        # Non-browser clients / TestClient do not send an Origin header
+        return True
+    return origin in settings.cors_origin_list
+
+
+def _is_ws_auth_allowed(websocket: WebSocket, settings: Settings) -> bool:
+    expected = settings.api_auth_token.get_secret_value()
+    if not expected:
+        return True
+    auth = websocket.headers.get("authorization", "")
+    token = auth[7:] if auth.startswith("Bearer ") else websocket.query_params.get("token", "")
+    return bool(token) and secrets.compare_digest(token, expected)
 
 
 def create_app(
@@ -84,9 +112,14 @@ def create_app(
         async def _paper_tick_loop() -> None:
             while True:
                 await asyncio.sleep(2.0)
-                if isinstance(container.broker, PaperBroker):
-                    container.broker.step_ticks()
-                    await container.broadcast_snapshot(event_type="tick")
+                try:
+                    if isinstance(container.broker, PaperBroker):
+                        container.broker.step_ticks()
+                        await container.broadcast_snapshot(event_type="tick")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Background paper tick loop error")
 
         if enable_background_ticks and isinstance(container.broker, PaperBroker):
             tick_task = asyncio.create_task(_paper_tick_loop())
@@ -99,38 +132,62 @@ def create_app(
                 tick_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await tick_task
+            for ws in list(container.ws_clients):
+                with contextlib.suppress(Exception):
+                    await ws.close()
+            container.ws_clients.clear()
             if isinstance(container.broker, KiwoomRestClient):
                 await container.broker.aclose()
 
+    disable_docs = resolved_settings.kiwoom_env == "live" and resolved_settings.live_trading_enabled
     app = FastAPI(
         title="Kiwoom Stock Auto-Trading API",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
     )
     app.state.container = container
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origin_list,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
     app.include_router(api_router)
 
     @app.websocket("/ws/live")
     async def websocket_live(websocket: WebSocket) -> None:
+        if not _is_ws_origin_allowed(websocket, resolved_settings):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        if not _is_ws_auth_allowed(websocket, resolved_settings):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        if len(container.ws_clients) >= MAX_WS_CLIENTS:
+            await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+            return
+
         await websocket.accept()
-        container.ws_clients.add(websocket)
         try:
             snapshot = await container.build_snapshot(event_type="snapshot")
             await websocket.send_json(snapshot)
+            container.ws_clients.add(websocket)
             while True:
-                # Keep connection open and ignore client heartbeat pings
-                await websocket.receive_text()
+                msg = await websocket.receive_text()
+                if len(msg) > 4096:
+                    await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
+                    break
         except WebSocketDisconnect:
-            container.ws_clients.discard(websocket)
+            pass
+        except asyncio.CancelledError:
+            raise
         except Exception:
+            logger.exception("WebSocket client error")
+        finally:
             container.ws_clients.discard(websocket)
 
     return app

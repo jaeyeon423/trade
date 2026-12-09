@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Play } from "lucide-react";
+import { AlertTriangle, Play } from "lucide-react";
 
 import { formatKRW, formatSignedKRW, formatSignedPct, krxColorClass } from "@/lib/format";
 import type {
@@ -35,23 +35,57 @@ export function BacktestPanel({
   const [rsiPeriod, setRsiPeriod] = useState("14");
   const [rsiOversold, setRsiOversold] = useState("30");
   const [rsiOverbought, setRsiOverbought] = useState("70");
+  const [formError, setFormError] = useState<string | null>(null);
 
-  const handleRun = async (event: React.FormEvent) => {
+  const handleRun = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    await onRunBacktest({
-      symbol,
-      strategy,
-      days: Number(days) || 180,
-      initial_capital: Number(initialCapital) || 10_000_000,
-      short_window: Number(shortWindow) || 5,
-      long_window: Number(longWindow) || 20,
-      rsi_period: Number(rsiPeriod) || 14,
-      rsi_oversold: Number(rsiOversold) || 30,
-      rsi_overbought: Number(rsiOverbought) || 70,
-      commission_rate: 0.00015,
-      sell_tax_rate: 0.0015,
-      slippage_bps: 5,
-    });
+    setFormError(null);
+
+    const parsedDays = Number(days);
+    const parsedCapital = Number(initialCapital);
+    const parsedShort = Number(shortWindow);
+    const parsedLong = Number(longWindow);
+    const parsedRsiPeriod = Number(rsiPeriod);
+    const parsedOversold = Number(rsiOversold);
+    const parsedOverbought = Number(rsiOverbought);
+
+    if (!Number.isInteger(parsedDays) || parsedDays < 30 || parsedDays > 500) {
+      setFormError("백테스트 기간은 30~500 거래일 사이여야 합니다.");
+      return;
+    }
+    if (!Number.isFinite(parsedCapital) || parsedCapital < 100_000) {
+      setFormError("초기 투자금은 100,000원 이상이어야 합니다.");
+      return;
+    }
+    if (strategy === "sma_crossover" && parsedShort >= parsedLong) {
+      setFormError("단기 SMA 기간은 장기 SMA 기간보다 작아야 합니다.");
+      return;
+    }
+    if (strategy === "rsi_mean_reversion" && parsedOversold >= parsedOverbought) {
+      setFormError("RSI 과매도 기준선은 과매수 기준선보다 작아야 합니다.");
+      return;
+    }
+
+    try {
+      await onRunBacktest({
+        symbol,
+        strategy,
+        days: parsedDays,
+        initial_capital: parsedCapital,
+        short_window: parsedShort,
+        long_window: parsedLong,
+        rsi_period: parsedRsiPeriod,
+        rsi_oversold: parsedOversold,
+        rsi_overbought: parsedOverbought,
+        commission_rate: 0.00015,
+        sell_tax_rate: 0.0015,
+        slippage_bps: 5,
+      });
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "백테스트 실행 중 오류가 발생했습니다."
+      );
+    }
   };
 
   const curvePoints = result?.equity_curve ?? [];
@@ -91,10 +125,20 @@ export function BacktestPanel({
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
-            <Play className="h-3.5 w-3.5" />
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
             {loading ? "시뮬레이션 중..." : "백테스트 실행"}
           </button>
         </div>
+
+        {formError && (
+          <div
+            role="alert"
+            className="mb-3 flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-300"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{formError}</span>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
           <div>
@@ -103,6 +147,7 @@ export function BacktestPanel({
             </label>
             <select
               id="bt-symbol"
+              name="symbol"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
@@ -121,6 +166,7 @@ export function BacktestPanel({
             </label>
             <select
               id="bt-strategy"
+              name="strategy"
               value={strategy}
               onChange={(e) => setStrategy(e.target.value as StrategyName)}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
@@ -136,6 +182,7 @@ export function BacktestPanel({
             </label>
             <input
               id="bt-days"
+              name="days"
               type="number"
               min="30"
               max="500"
@@ -151,6 +198,7 @@ export function BacktestPanel({
             </label>
             <input
               id="bt-capital"
+              name="initial_capital"
               type="number"
               min="100000"
               step="100000"
@@ -168,7 +216,10 @@ export function BacktestPanel({
                 </label>
                 <input
                   id="bt-short"
+                  name="short_window"
                   type="number"
+                  min="2"
+                  max="100"
                   value={shortWindow}
                   onChange={(e) => setShortWindow(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
@@ -180,7 +231,10 @@ export function BacktestPanel({
                 </label>
                 <input
                   id="bt-long"
+                  name="long_window"
                   type="number"
+                  min="3"
+                  max="250"
                   value={longWindow}
                   onChange={(e) => setLongWindow(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
@@ -195,7 +249,10 @@ export function BacktestPanel({
                 </label>
                 <input
                   id="bt-rsi-p"
+                  name="rsi_period"
                   type="number"
+                  min="2"
+                  max="100"
                   value={rsiPeriod}
                   onChange={(e) => setRsiPeriod(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1.5 text-xs text-slate-100"
@@ -207,7 +264,10 @@ export function BacktestPanel({
                 </label>
                 <input
                   id="bt-rsi-os"
+                  name="rsi_oversold"
                   type="number"
+                  min="1"
+                  max="49"
                   value={rsiOversold}
                   onChange={(e) => setRsiOversold(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1.5 text-xs text-slate-100"
@@ -219,7 +279,10 @@ export function BacktestPanel({
                 </label>
                 <input
                   id="bt-rsi-ob"
+                  name="rsi_overbought"
                   type="number"
+                  min="51"
+                  max="99"
                   value={rsiOverbought}
                   onChange={(e) => setRsiOverbought(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1.5 text-xs text-slate-100"
@@ -269,7 +332,12 @@ export function BacktestPanel({
 
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
             <h3 className="mb-2 text-sm font-semibold text-slate-200">자산 곡선 (Equity Curve)</h3>
-            <svg viewBox="0 0 700 180" className="w-full">
+            <svg
+              viewBox="0 0 700 180"
+              className="w-full"
+              role="img"
+              aria-label={`${result.symbol} 백테스트 자산 곡선`}
+            >
               {curveSvgPath && (
                 <path
                   d={curveSvgPath}
@@ -290,17 +358,17 @@ export function BacktestPanel({
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <th className="py-2 pr-3">진입일</th>
-                      <th className="py-2 pr-3">청산일</th>
-                      <th className="py-2 pr-3 text-right">진입가</th>
-                      <th className="py-2 pr-3 text-right">청산가</th>
-                      <th className="py-2 pr-3 text-right">수량</th>
-                      <th className="py-2 text-right">손익 (수익률)</th>
+                      <th scope="col" className="py-2 pr-3">진입일</th>
+                      <th scope="col" className="py-2 pr-3">청산일</th>
+                      <th scope="col" className="py-2 pr-3 text-right">진입가</th>
+                      <th scope="col" className="py-2 pr-3 text-right">청산가</th>
+                      <th scope="col" className="py-2 pr-3 text-right">수량</th>
+                      <th scope="col" className="py-2 text-right">손익 (수익률)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {result.trades.map((trade, idx) => (
-                      <tr key={`${trade.entry_date}-${idx}`}>
+                      <tr key={`${trade.entry_date}-${trade.exit_date}-${idx}`}>
                         <td className="py-2 pr-3 text-slate-200">{trade.entry_date}</td>
                         <td className="py-2 pr-3 text-slate-200">{trade.exit_date}</td>
                         <td className="py-2 pr-3 text-right text-slate-300">

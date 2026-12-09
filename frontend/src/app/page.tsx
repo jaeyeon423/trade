@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 
 import { AccountOverview } from "@/components/AccountOverview";
@@ -24,6 +24,24 @@ import type {
   SymbolInfo,
 } from "@/lib/types";
 
+function isValidSnapshot(value: unknown): value is LiveSnapshotMessage {
+  if (!value || typeof value !== "object") return false;
+  const msg = value as Partial<LiveSnapshotMessage>;
+  return (
+    Array.isArray(msg.quotes) &&
+    Boolean(msg.account && typeof msg.account === "object") &&
+    Boolean(msg.bot && typeof msg.bot === "object") &&
+    Boolean(msg.risk && typeof msg.risk === "object")
+  );
+}
+
+function generateClientOrderId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `ui-${crypto.randomUUID()}`;
+  }
+  return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function DashboardPage() {
   const [activeTab, setActiveTab] = useState<"terminal" | "backtest">("terminal");
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -37,21 +55,28 @@ export default function DashboardPage() {
   const [wsConnected, setWsConnected] = useState(false);
   const [orderError, setOrderError] = useState<string | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState(false);
   const [backtestResult, setBacktestResult] = useState<BacktestResult | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
   const [botStrategy, setBotStrategy] = useState<StrategyName>("sma_crossover");
 
-  const loadAllRest = useCallback(async (symbolToLoad: string) => {
+  const selectedSymbolRef = useRef(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
+  const wsConnectedRef = useRef(wsConnected);
+  wsConnectedRef.current = wsConnected;
+
+  const loadAllRest = useCallback(async (symbolToLoad: string, signal?: AbortSignal) => {
     try {
       const [h, syms, acc, ch, ords, bt, rk] = await Promise.all([
-        tradingApi.getHealth(),
-        tradingApi.getSymbols(),
-        tradingApi.getAccount(),
-        tradingApi.getChart(symbolToLoad, 90),
-        tradingApi.getOrders(),
-        tradingApi.getBotStatus(),
-        tradingApi.getRiskStatus(),
+        tradingApi.getHealth(signal),
+        tradingApi.getSymbols(signal),
+        tradingApi.getAccount(signal),
+        tradingApi.getChart(symbolToLoad, 90, signal),
+        tradingApi.getOrders(signal),
+        tradingApi.getBotStatus(signal),
+        tradingApi.getRiskStatus(signal),
       ]);
+      if (signal?.aborted) return;
       setHealth(h);
       setSymbols(syms);
       setAccount(acc);
@@ -61,70 +86,114 @@ export default function DashboardPage() {
       setRisk(rk);
       setBackendError(null);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setBackendError(
         err instanceof Error
-          ? `백엔드 API 연결 대기 중: ${err.message}`
+          ? `백엔드 API 오류: ${err.message}`
           : "백엔드 API에 연결할 수 없습니다."
       );
     }
   }, []);
 
+  // Load REST state & chart when selectedSymbol changes (with AbortController)
   useEffect(() => {
-    void loadAllRest(selectedSymbol);
-  }, [loadAllRest, selectedSymbol]);
+    const controller = new AbortController();
+    void loadAllRest(selectedSymbol, controller.signal);
 
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-    let active = true;
-
-    try {
-      ws = new WebSocket(WS_LIVE_URL);
-      ws.onopen = () => {
-        if (active) setWsConnected(true);
-      };
-      ws.onclose = () => {
-        if (active) setWsConnected(false);
-      };
-      ws.onerror = () => {
-        if (active) setWsConnected(false);
-      };
-      ws.onmessage = (event) => {
-        if (!active) return;
-        try {
-          const payload = JSON.parse(String(event.data)) as LiveSnapshotMessage;
-          setSymbols(payload.quotes);
-          setAccount(payload.account);
-          setBot(payload.bot);
-          setRisk(payload.risk);
-        } catch {
-          // ignore malformed frames
-        }
-      };
-    } catch {
-      setWsConnected(false);
-    }
-
-    const fallbackInterval = setInterval(() => {
-      void tradingApi
-        .getChart(selectedSymbol, 90)
-        .then(setCandles)
-        .catch(() => undefined);
+    const chartInterval = setInterval(() => {
+      if (wsConnectedRef.current) {
+        void tradingApi
+          .getChart(selectedSymbol, 90, controller.signal)
+          .then((ch) => {
+            if (!controller.signal.aborted) setCandles(ch);
+          })
+          .catch(() => undefined);
+      } else {
+        void loadAllRest(selectedSymbol, controller.signal);
+      }
     }, 5000);
 
     return () => {
-      active = false;
-      clearInterval(fallbackInterval);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close();
+      controller.abort();
+      clearInterval(chartInterval);
+    };
+  }, [loadAllRest, selectedSymbol]);
+
+  // Persistent WebSocket live feed with reconnect & CONNECTING-safe cleanup
+  useEffect(() => {
+    let active = true;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+
+    const connect = () => {
+      if (!active) return;
+      try {
+        ws = new WebSocket(WS_LIVE_URL);
+        ws.onopen = () => {
+          if (!active) {
+            ws?.close();
+            return;
+          }
+          attempt = 0;
+          setWsConnected(true);
+        };
+        ws.onclose = () => {
+          if (!active) return;
+          setWsConnected(false);
+          const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
+          attempt += 1;
+          reconnectTimer = setTimeout(connect, delay);
+        };
+        ws.onerror = () => {
+          if (active) setWsConnected(false);
+        };
+        ws.onmessage = (event) => {
+          if (!active) return;
+          try {
+            const parsed: unknown = JSON.parse(String(event.data));
+            if (!isValidSnapshot(parsed)) return;
+            setSymbols(parsed.quotes);
+            setAccount(parsed.account);
+            setBot(parsed.bot);
+            setRisk(parsed.risk);
+          } catch {
+            // ignore malformed frames
+          }
+        };
+      } catch {
+        setWsConnected(false);
       }
     };
-  }, [selectedSymbol]);
+
+    connect();
+
+    return () => {
+      active = false;
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+      }
+      if (ws) {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => ws?.close();
+        }
+      }
+    };
+  }, []);
 
   const handleSubmitOrder = async (payload: OrderRequestPayload) => {
     setOrderError(null);
     try {
-      await tradingApi.placeOrder(payload);
-      await loadAllRest(selectedSymbol);
+      await tradingApi.placeOrder({
+        ...payload,
+        client_order_id: payload.client_order_id ?? generateClientOrderId(),
+      });
+      await loadAllRest(selectedSymbolRef.current);
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : "주문 처리 중 오류가 발생했습니다.");
     }
@@ -134,46 +203,79 @@ export default function DashboardPage() {
     setOrderError(null);
     try {
       await tradingApi.cancelOrder(orderId, symbol, quantity);
-      await loadAllRest(selectedSymbol);
+      await loadAllRest(selectedSymbolRef.current);
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : "주문 취소 실패");
     }
   };
 
   const handleToggleKillSwitch = async () => {
-    const nextActive = !(risk?.kill_switch_active ?? false);
-    const updatedRisk = await tradingApi.toggleKillSwitch(
-      nextActive,
-      nextActive ? "대시보드 긴급 킬스위치 작동" : "수동 해제"
-    );
-    setRisk(updatedRisk);
-    await loadAllRest(selectedSymbol);
+    if (actionPending) return;
+    setActionPending(true);
+    setBackendError(null);
+    try {
+      const nextActive = !(risk?.kill_switch_active ?? false);
+      const updatedRisk = await tradingApi.toggleKillSwitch(
+        nextActive,
+        nextActive ? "대시보드 긴급 킬스위치 작동" : "수동 해제"
+      );
+      setRisk(updatedRisk);
+      await loadAllRest(selectedSymbolRef.current);
+    } catch (err) {
+      setBackendError(
+        err instanceof Error ? `킬스위치 제어 실패: ${err.message}` : "킬스위치 제어 실패"
+      );
+    } finally {
+      setActionPending(false);
+    }
   };
 
   const handleToggleBot = async () => {
-    if (bot?.running) {
-      const stopped = await tradingApi.stopBot();
-      setBot(stopped);
-    } else {
-      const started = await tradingApi.startBot({
-        strategy: botStrategy,
-        symbols: ["005930", "000660", "035420", "035720"],
-        order_qty: 2,
-        interval_seconds: 5,
-        short_window: 5,
-        long_window: 20,
-        rsi_period: 14,
-        rsi_oversold: 30,
-        rsi_overbought: 70,
-      });
-      setBot(started);
+    if (actionPending) return;
+    setActionPending(true);
+    setBackendError(null);
+    try {
+      if (bot?.running) {
+        const stopped = await tradingApi.stopBot();
+        setBot(stopped);
+      } else {
+        const started = await tradingApi.startBot({
+          strategy: botStrategy,
+          symbols: ["005930", "000660", "035420", "035720"],
+          order_qty: 2,
+          interval_seconds: 5,
+          short_window: 5,
+          long_window: 20,
+          rsi_period: 14,
+          rsi_oversold: 30,
+          rsi_overbought: 70,
+        });
+        setBot(started);
+      }
+    } catch (err) {
+      setBackendError(
+        err instanceof Error ? `자동매매 제어 실패: ${err.message}` : "자동매매 제어 실패"
+      );
+    } finally {
+      setActionPending(false);
     }
   };
 
   const handleEvaluateOnce = async () => {
-    const updated = await tradingApi.evaluateBotOnce();
-    setBot(updated);
-    await loadAllRest(selectedSymbol);
+    if (actionPending) return;
+    setActionPending(true);
+    setBackendError(null);
+    try {
+      const updated = await tradingApi.evaluateBotOnce();
+      setBot(updated);
+      await loadAllRest(selectedSymbolRef.current);
+    } catch (err) {
+      setBackendError(
+        err instanceof Error ? `전략 평가 실패: ${err.message}` : "전략 평가 실패"
+      );
+    } finally {
+      setActionPending(false);
+    }
   };
 
   const handleRunBacktest = async (payload: BacktestRequestPayload) => {
@@ -199,6 +301,7 @@ export default function DashboardPage() {
         killSwitchActive={risk?.kill_switch_active ?? false}
         botRunning={bot?.running ?? false}
         activeTab={activeTab}
+        actionPending={actionPending}
         onSelectTab={setActiveTab}
         onToggleKillSwitch={() => void handleToggleKillSwitch()}
         onToggleBot={() => void handleToggleBot()}
@@ -206,14 +309,17 @@ export default function DashboardPage() {
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-5">
         {backendError && (
-          <div className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          <div
+            role="alert"
+            className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
+          >
             <span>{backendError}</span>
             <button
               type="button"
               onClick={() => void loadAllRest(selectedSymbol)}
               className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2.5 py-1 font-semibold hover:bg-amber-500/30"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> 다시 연결
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> 다시 연결
             </button>
           </div>
         )}
@@ -238,7 +344,8 @@ export default function DashboardPage() {
                       자동매매 엔진 로그 ({bot?.running ? "실행 중" : "대기 중"})
                     </h2>
                     <p className="text-xs text-slate-400">
-                      1회 주문 한도 {risk ? `${risk.max_single_order_krw.toLocaleString("ko-KR")}원` : "-"} · 일일 손실 한도{" "}
+                      1회 주문 한도{" "}
+                      {risk ? `${risk.max_single_order_krw.toLocaleString("ko-KR")}원` : "-"} · 일일 손실 한도{" "}
                       {risk ? `${risk.max_daily_loss_pct}%` : "-"}
                     </p>
                   </div>
@@ -255,8 +362,9 @@ export default function DashboardPage() {
                     </select>
                     <button
                       type="button"
+                      disabled={actionPending}
                       onClick={() => void handleEvaluateOnce()}
-                      className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                      className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
                     >
                       즉시 1회 평가
                     </button>
@@ -269,9 +377,9 @@ export default function DashboardPage() {
                   </p>
                 ) : (
                   <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs">
-                    {bot.recent_events.slice(0, 12).map((ev, idx) => (
+                    {bot.recent_events.slice(0, 12).map((ev) => (
                       <div
-                        key={`${ev.timestamp}-${ev.symbol}-${idx}`}
+                        key={`${ev.timestamp}-${ev.symbol}-${ev.action}-${ev.detail}`}
                         className="flex items-center justify-between rounded bg-slate-950/60 px-3 py-1.5"
                       >
                         <span className="font-medium text-slate-200">
@@ -300,6 +408,7 @@ export default function DashboardPage() {
           </div>
         ) : (
           <BacktestPanel
+            key={selectedSymbol}
             symbols={symbols}
             defaultSymbol={selectedSymbol}
             result={backtestResult}

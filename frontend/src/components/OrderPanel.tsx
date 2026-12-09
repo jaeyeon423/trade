@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, XCircle } from "lucide-react";
 
 import { formatKRW, formatSignedPct, isValidKrxSymbol, krxColorClass } from "@/lib/format";
@@ -34,16 +34,20 @@ export function OrderPanel({
   const [price, setPrice] = useState("72500");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
+
+  const symbolsRef = useRef(symbols);
+  symbolsRef.current = symbols;
 
   useEffect(() => {
     setSymbolInput(selectedSymbol);
-    const matched = symbols.find((s) => s.symbol === selectedSymbol);
+    const matched = symbolsRef.current.find((s) => s.symbol === selectedSymbol);
     if (matched && matched.quote.price > 0) {
       setPrice(String(Math.round(matched.quote.price)));
     }
-  }, [selectedSymbol, symbols]);
+  }, [selectedSymbol]);
 
-  const handleOrderSubmit = async (event: React.FormEvent) => {
+  const handleOrderSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setValidationError(null);
 
@@ -60,8 +64,8 @@ export function OrderPanel({
     }
 
     const priceNum = Number(price);
-    if (orderType === "LIMIT" && (!Number.isFinite(priceNum) || priceNum <= 0)) {
-      setValidationError("지정가 주문에는 양수 주문단가가 필요합니다.");
+    if (orderType === "LIMIT" && (!Number.isFinite(priceNum) || priceNum < 1)) {
+      setValidationError("지정가 주문에는 1원 이상의 주문단가가 필요합니다.");
       return;
     }
 
@@ -79,22 +83,33 @@ export function OrderPanel({
     }
   };
 
+  const handleCancel = async (orderId: string, symbol: string, orderQty: number) => {
+    setCancellingOrderId(orderId);
+    try {
+      await onCancelOrder(orderId, symbol, orderQty);
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
+
+  const trimmedSymbol = symbolInput.trim();
   const estimatedNotional =
     (Number(quantity) || 0) *
     (orderType === "LIMIT"
       ? Number(price) || 0
-      : symbols.find((s) => s.symbol === symbolInput)?.quote.price ?? (Number(price) || 0));
+      : symbols.find((s) => s.symbol === trimmedSymbol)?.quote.price ?? (Number(price) || 0));
 
   return (
     <section className="space-y-4">
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <h2 className="mb-3 text-sm font-semibold text-slate-100">수동 주문 티켓</h2>
 
-        <div className="mb-3 grid grid-cols-2 gap-1.5">
+        <div className="mb-3 grid grid-cols-2 gap-1.5" role="group" aria-label="관심 종목 선택">
           {symbols.map((item) => (
             <button
               key={item.symbol}
               type="button"
+              aria-pressed={selectedSymbol === item.symbol}
               onClick={() => onSelectSymbol(item.symbol)}
               className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
                 selectedSymbol === item.symbol
@@ -120,15 +135,16 @@ export function OrderPanel({
             role="alert"
             className="mb-3 flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-300"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{validationError ?? errorMessage}</span>
           </div>
         )}
 
         <form onSubmit={handleOrderSubmit} className="space-y-3">
-          <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-950 p-1">
+          <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-950 p-1" role="group" aria-label="매수 매도 구분">
             <button
               type="button"
+              aria-pressed={side === "BUY"}
               onClick={() => setSide("BUY")}
               className={`rounded-md py-1.5 text-xs font-bold transition ${
                 side === "BUY" ? "bg-red-600 text-white" : "text-slate-400 hover:text-slate-200"
@@ -138,6 +154,7 @@ export function OrderPanel({
             </button>
             <button
               type="button"
+              aria-pressed={side === "SELL"}
               onClick={() => setSide("SELL")}
               className={`rounded-md py-1.5 text-xs font-bold transition ${
                 side === "SELL" ? "bg-blue-600 text-white" : "text-slate-400 hover:text-slate-200"
@@ -154,6 +171,7 @@ export function OrderPanel({
               </label>
               <input
                 id="order-symbol"
+                name="symbol"
                 aria-label="종목코드"
                 value={symbolInput}
                 onChange={(e) => setSymbolInput(e.target.value)}
@@ -168,6 +186,7 @@ export function OrderPanel({
               </label>
               <select
                 id="order-type"
+                name="order_type"
                 aria-label="주문유형"
                 value={orderType}
                 onChange={(e) => setOrderType(e.target.value as OrderType)}
@@ -186,9 +205,11 @@ export function OrderPanel({
               </label>
               <input
                 id="order-qty"
+                name="quantity"
                 aria-label="주문수량"
                 type="number"
                 min="1"
+                max="1000000"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
@@ -201,9 +222,10 @@ export function OrderPanel({
               </label>
               <input
                 id="order-price"
+                name="price"
                 aria-label="주문단가"
                 type="number"
-                min="100"
+                min="1"
                 disabled={orderType === "MARKET"}
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
@@ -267,13 +289,14 @@ export function OrderPanel({
                   {order.status === "OPEN" && (
                     <button
                       type="button"
+                      disabled={cancellingOrderId === order.order_id}
                       onClick={() =>
-                        onCancelOrder(order.order_id, order.symbol, order.quantity)
+                        void handleCancel(order.order_id, order.symbol, order.quantity)
                       }
                       aria-label={`주문 ${order.order_id} 취소`}
-                      className="text-slate-400 hover:text-red-400"
+                      className="text-slate-400 hover:text-red-400 disabled:opacity-40"
                     >
-                      <XCircle className="h-4 w-4" />
+                      <XCircle className="h-4 w-4" aria-hidden="true" />
                     </button>
                   )}
                 </div>

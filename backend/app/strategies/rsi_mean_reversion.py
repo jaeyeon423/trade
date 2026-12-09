@@ -31,9 +31,8 @@ class RsiMeanReversionStrategy(BaseStrategy):
         rsi = compute_rsi(df["close"], self.period)
         prev_rsi = rsi.shift(1)
 
-        buy_cond = (prev_rsi <= self.oversold) & (rsi > self.oversold) | (
-            (rsi <= self.oversold) & (prev_rsi > self.oversold)
-        )
+        # Single-edge mean reversion: buy on oversold recovery, sell on overbought entry
+        buy_cond = (prev_rsi <= self.oversold) & (rsi > self.oversold)
         sell_cond = (prev_rsi < self.overbought) & (rsi >= self.overbought)
 
         signals = signals.mask(buy_cond, 1).mask(sell_cond, -1)

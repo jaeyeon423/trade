@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+KRX_CODE_RE = re.compile(r"^\d{6}$")
 
 
 def utc_now_iso() -> str:
@@ -40,16 +44,17 @@ class OrderRequest(BaseModel):
     side: OrderSide
     order_type: OrderType = OrderType.MARKET
     quantity: int = Field(..., gt=0, le=1_000_000)
-    price: float | None = Field(default=None, gt=0)
-    client_order_id: str | None = Field(default=None, max_length=64)
+    price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    client_order_id: str | None = Field(default=None, min_length=1, max_length=64)
 
-    @field_validator("price")
-    @classmethod
-    def _validate_limit_price(cls, value: float | None, info: Any) -> float | None:
-        order_type = info.data.get("order_type")
-        if order_type == OrderType.LIMIT and (value is None or value <= 0):
-            raise ValueError("Limit orders require a positive price.")
-        return value
+    @model_validator(mode="after")
+    def _validate_order_price_rules(self) -> OrderRequest:
+        if self.order_type == OrderType.LIMIT:
+            if self.price is None or not math.isfinite(self.price) or self.price < 1.0:
+                raise ValueError("Limit orders require a finite price of at least 1 KRW.")
+        elif self.order_type == OrderType.MARKET and self.price is not None:
+            raise ValueError("Market orders must not specify a price.")
+        return self
 
 
 class OrderRecord(BaseModel):
@@ -135,22 +140,33 @@ class BotStartRequest(BaseModel):
     strategy: StrategyName = StrategyName.SMA_CROSSOVER
     symbols: list[str] = Field(default_factory=lambda: ["005930"], min_length=1, max_length=20)
     order_qty: int = Field(default=5, gt=0, le=10_000)
-    interval_seconds: float = Field(default=5.0, ge=0.5, le=3600.0)
+    interval_seconds: float = Field(default=5.0, ge=0.5, le=3600.0, allow_inf_nan=False)
     short_window: int = Field(default=5, ge=2, le=100)
     long_window: int = Field(default=20, ge=3, le=250)
     rsi_period: int = Field(default=14, ge=2, le=100)
-    rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0)
-    rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0)
+    rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0, allow_inf_nan=False)
+    rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0, allow_inf_nan=False)
 
     @field_validator("symbols")
     @classmethod
     def _validate_symbols(cls, values: list[str]) -> list[str]:
-        import re
-
+        seen: set[str] = set()
+        deduped: list[str] = []
         for sym in values:
-            if not re.fullmatch(r"\d{6}", sym):
+            if not KRX_CODE_RE.fullmatch(sym):
                 raise ValueError(f"Invalid 6-digit KRX symbol: {sym}")
-        return values
+            if sym not in seen:
+                seen.add(sym)
+                deduped.append(sym)
+        return deduped
+
+    @model_validator(mode="after")
+    def _validate_windows(self) -> BotStartRequest:
+        if self.short_window >= self.long_window:
+            raise ValueError("short_window must be strictly less than long_window.")
+        if self.rsi_oversold >= self.rsi_overbought:
+            raise ValueError("rsi_oversold must be strictly less than rsi_overbought.")
+        return self
 
 
 class BotEvaluationEvent(BaseModel):
@@ -176,15 +192,23 @@ class BacktestRequest(BaseModel):
     symbol: str = Field(default="005930", pattern=r"^\d{6}$")
     strategy: StrategyName = StrategyName.SMA_CROSSOVER
     days: int = Field(default=180, ge=30, le=500)
-    initial_capital: float = Field(default=10_000_000.0, gt=0)
+    initial_capital: float = Field(default=10_000_000.0, gt=0, allow_inf_nan=False)
     short_window: int = Field(default=5, ge=2, le=100)
     long_window: int = Field(default=20, ge=3, le=250)
     rsi_period: int = Field(default=14, ge=2, le=100)
-    rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0)
-    rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0)
-    commission_rate: float = Field(default=0.00015, ge=0.0, le=0.05)
-    sell_tax_rate: float = Field(default=0.0015, ge=0.0, le=0.05)
-    slippage_bps: float = Field(default=5.0, ge=0.0, le=200.0)
+    rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0, allow_inf_nan=False)
+    rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0, allow_inf_nan=False)
+    commission_rate: float = Field(default=0.00015, ge=0.0, le=0.05, allow_inf_nan=False)
+    sell_tax_rate: float = Field(default=0.0015, ge=0.0, le=0.05, allow_inf_nan=False)
+    slippage_bps: float = Field(default=5.0, ge=0.0, le=200.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_windows(self) -> BacktestRequest:
+        if self.short_window >= self.long_window:
+            raise ValueError("short_window must be strictly less than long_window.")
+        if self.rsi_oversold >= self.rsi_overbought:
+            raise ValueError("rsi_oversold must be strictly less than rsi_overbought.")
+        return self
 
 
 class EquityPoint(BaseModel):

@@ -13,7 +13,11 @@ interface AccountOverviewProps {
 export function AccountOverview({ account, onSelectSymbol }: AccountOverviewProps) {
   if (!account) {
     return (
-      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <section
+        role="status"
+        aria-live="polite"
+        className="rounded-xl border border-slate-800 bg-slate-900/60 p-4"
+      >
         <p className="text-sm text-slate-400">계좌 정보를 불러오는 중입니다...</p>
       </section>
     );
@@ -25,7 +29,7 @@ export function AccountOverview({ account, onSelectSymbol }: AccountOverviewProp
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span>총 평가자산</span>
-            <Wallet className="h-4 w-4 text-slate-500" />
+            <Wallet className="h-4 w-4 text-slate-500" aria-hidden="true" />
           </div>
           <p className="mt-1.5 text-lg font-bold text-slate-100">
             {formatKRW(account.total_equity)}
@@ -73,23 +77,28 @@ export function AccountOverview({ account, onSelectSymbol }: AccountOverviewProp
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-800 text-slate-400">
                 <tr>
-                  <th className="py-2 pr-3">종목</th>
-                  <th className="py-2 pr-3 text-right">수량</th>
-                  <th className="py-2 pr-3 text-right">매입단가</th>
-                  <th className="py-2 pr-3 text-right">현재가</th>
-                  <th className="py-2 pr-3 text-right">평가금액</th>
-                  <th className="py-2 text-right">평가손익 (수익률)</th>
+                  <th scope="col" className="py-2 pr-3">종목</th>
+                  <th scope="col" className="py-2 pr-3 text-right">수량</th>
+                  <th scope="col" className="py-2 pr-3 text-right">매입단가</th>
+                  <th scope="col" className="py-2 pr-3 text-right">현재가</th>
+                  <th scope="col" className="py-2 pr-3 text-right">평가금액</th>
+                  <th scope="col" className="py-2 text-right">평가손익 (수익률)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {account.positions.map((pos) => (
                   <tr
                     key={pos.symbol}
-                    onClick={() => onSelectSymbol(pos.symbol)}
-                    className="cursor-pointer transition hover:bg-slate-800/40"
+                    className="transition hover:bg-slate-800/40"
                   >
                     <td className="py-2 pr-3 font-medium text-slate-100">
-                      {pos.name} <span className="text-slate-500">({pos.symbol})</span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol(pos.symbol)}
+                        className="text-left hover:text-emerald-300 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+                      >
+                        {pos.name} <span className="text-slate-500">({pos.symbol})</span>
+                      </button>
                     </td>
                     <td className="py-2 pr-3 text-right text-slate-200">
                       {pos.quantity.toLocaleString("ko-KR")}주

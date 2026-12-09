@@ -18,35 +18,85 @@ export const API_BASE_URL =
 export const WS_LIVE_URL =
   process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/live";
 
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      if (body.detail) message = body.detail;
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new Error(message);
+const REQUEST_TIMEOUT_MS = 10_000;
+
+interface FastApiErrorBody {
+  detail?: string | Array<{ msg?: string }>;
+}
+
+function extractErrorMessage(body: FastApiErrorBody, fallback: string): string {
+  if (typeof body.detail === "string" && body.detail.trim()) {
+    return body.detail;
   }
-  return (await response.json()) as T;
+  if (Array.isArray(body.detail) && body.detail.length > 0) {
+    const joined = body.detail
+      .map((item) => item?.msg)
+      .filter((msg): msg is string => Boolean(msg))
+      .join(", ");
+    if (joined) return joined;
+  }
+  return fallback;
+}
+
+async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  let signal = init?.signal;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let timeoutController: AbortController | undefined;
+
+  if (!signal) {
+    timeoutController = new AbortController();
+    signal = timeoutController.signal;
+    timeoutId = setTimeout(() => timeoutController?.abort(), REQUEST_TIMEOUT_MS);
+  }
+
+  try {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      signal,
+      headers: {
+        ...headers,
+        ...(init?.headers ?? {}),
+      },
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const body = (await response.json()) as FastApiErrorBody;
+        message = extractErrorMessage(body, message);
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new Error(message);
+    }
+    return (await response.json()) as T;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 export const tradingApi = {
-  getHealth: () => apiRequest<HealthResponse>("/api/v1/health"),
-  getSymbols: () => apiRequest<SymbolInfo[]>("/api/v1/symbols"),
-  getAccount: () => apiRequest<AccountSummary>("/api/v1/account"),
-  getChart: (symbol: string, days = 90) =>
-    apiRequest<Candle[]>(`/api/v1/chart/${symbol}?days=${days}`),
-  getOrders: () => apiRequest<OrderRecord[]>("/api/v1/orders"),
+  getHealth: (signal?: AbortSignal) =>
+    apiRequest<HealthResponse>("/api/v1/health", { signal }),
+  getSymbols: (signal?: AbortSignal) =>
+    apiRequest<SymbolInfo[]>("/api/v1/symbols", { signal }),
+  getAccount: (signal?: AbortSignal) =>
+    apiRequest<AccountSummary>("/api/v1/account", { signal }),
+  getChart: (symbol: string, days = 90, signal?: AbortSignal) =>
+    apiRequest<Candle[]>(
+      `/api/v1/chart/${encodeURIComponent(symbol)}?days=${days}`,
+      { signal }
+    ),
+  getOrders: (signal?: AbortSignal) =>
+    apiRequest<OrderRecord[]>("/api/v1/orders", { signal }),
   placeOrder: (payload: OrderRequestPayload) =>
     apiRequest<OrderRecord>("/api/v1/orders", {
       method: "POST",
@@ -57,13 +107,15 @@ export const tradingApi = {
       `/api/v1/orders/${encodeURIComponent(orderId)}/cancel?symbol=${encodeURIComponent(symbol)}&quantity=${quantity}`,
       { method: "POST" }
     ),
-  getRiskStatus: () => apiRequest<RiskStatus>("/api/v1/risk/status"),
+  getRiskStatus: (signal?: AbortSignal) =>
+    apiRequest<RiskStatus>("/api/v1/risk/status", { signal }),
   toggleKillSwitch: (active: boolean, reason: string) =>
     apiRequest<RiskStatus>("/api/v1/risk/kill-switch", {
       method: "POST",
       body: JSON.stringify({ active, reason }),
     }),
-  getBotStatus: () => apiRequest<BotStatus>("/api/v1/bot/status"),
+  getBotStatus: (signal?: AbortSignal) =>
+    apiRequest<BotStatus>("/api/v1/bot/status", { signal }),
   startBot: (payload: BotStartPayload) =>
     apiRequest<BotStatus>("/api/v1/bot/start", {
       method: "POST",

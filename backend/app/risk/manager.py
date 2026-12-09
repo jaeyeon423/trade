@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections import deque
 
-from app.models.schemas import AccountSummary, OrderRequest, OrderSide, RiskStatus
+from app.models.schemas import (
+    AccountSummary,
+    OrderRecord,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    RiskStatus,
+)
 
 KRX_SYMBOL_RE = re.compile(r"^\d{6}$")
+MAX_SEEN_ORDER_IDS = 5_000
 
 
 class RiskViolationError(RuntimeError):
@@ -32,7 +43,8 @@ class RiskManager:
         self._max_position_weight_pct = float(max_position_weight_pct)
         self._kill_switch_active = False
         self._kill_switch_reason = ""
-        self._seen_client_order_ids: set[str] = set()
+        self._seen_order: deque[str] = deque()
+        self._seen_set: set[str] = set()
 
     def activate_kill_switch(self, reason: str = "Manual emergency stop") -> RiskStatus:
         self._kill_switch_active = True
@@ -58,8 +70,23 @@ class RiskManager:
         )
 
     def record_client_order_id(self, client_order_id: str | None) -> None:
-        if client_order_id:
-            self._seen_client_order_ids.add(client_order_id)
+        if not client_order_id:
+            return
+        normalized = client_order_id.strip()
+        if not normalized or normalized in self._seen_set:
+            return
+        if len(self._seen_order) >= MAX_SEEN_ORDER_IDS:
+            evicted = self._seen_order.popleft()
+            self._seen_set.discard(evicted)
+        self._seen_order.append(normalized)
+        self._seen_set.add(normalized)
+
+    def release_client_order_id(self, client_order_id: str | None) -> None:
+        if not client_order_id:
+            return
+        normalized = client_order_id.strip()
+        if normalized in self._seen_set:
+            self._seen_set.discard(normalized)
 
     def validate_order(
         self,
@@ -67,6 +94,7 @@ class RiskManager:
         *,
         reference_price: float,
         account: AccountSummary,
+        open_orders: list[OrderRecord] | None = None,
     ) -> None:
         """Validate order against kill-switch, symbol format, sizing, and loss limits."""
         if self._kill_switch_active:
@@ -80,13 +108,22 @@ class RiskManager:
         if order.quantity <= 0:
             raise RiskViolationError("Order quantity must be positive.")
 
-        if order.client_order_id and order.client_order_id in self._seen_client_order_ids:
-            raise DuplicateOrderError(
-                f"Duplicate client_order_id detected: {order.client_order_id}"
-            )
+        if order.client_order_id:
+            normalized_id = order.client_order_id.strip()
+            if normalized_id in self._seen_set:
+                raise DuplicateOrderError(
+                    f"Duplicate client_order_id detected: {normalized_id}"
+                )
 
-        effective_price = float(order.price) if order.price is not None else float(reference_price)
-        if effective_price <= 0:
+        # Market orders MUST always be valued at the trusted reference quote price.
+        if order.order_type == OrderType.LIMIT:
+            effective_price = (
+                float(order.price) if order.price is not None else float(reference_price)
+            )
+        else:
+            effective_price = float(reference_price)
+
+        if not math.isfinite(effective_price) or effective_price <= 0:
             raise RiskViolationError("Reference price must be positive for order validation.")
 
         order_notional = effective_price * order.quantity
@@ -113,7 +150,14 @@ class RiskManager:
                 (p for p in account.positions if p.symbol == order.symbol), None
             )
             existing_val = existing_pos.market_value if existing_pos else 0.0
-            projected_val = existing_val + order_notional
+            pending_buy_val = sum(
+                (o.requested_price or effective_price) * o.quantity
+                for o in (open_orders or [])
+                if o.symbol == order.symbol
+                and o.side == OrderSide.BUY
+                and o.status == OrderStatus.OPEN
+            )
+            projected_val = existing_val + pending_buy_val + order_notional
             equity = max(account.total_equity, 1.0)
             projected_weight = projected_val / equity * 100.0
             if projected_weight > self._max_position_weight_pct:

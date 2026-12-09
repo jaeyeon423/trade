@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections import deque
 from datetime import date, timedelta
 from uuid import uuid4
 
@@ -33,6 +34,8 @@ SEEDED_STOCKS: tuple[tuple[str, str, str, float, float], ...] = (
     ("035420", "NAVER", "KOSPI", 204_500.0, 0.020),
     ("035720", "카카오", "KOSPI", 44_200.0, 0.023),
 )
+
+SEED_TRADING_DAYS = 560
 
 
 def _round_krx_tick(price: float) -> float:
@@ -81,20 +84,19 @@ class PaperBroker(BrokerClient):
         self._daily_start_equity = float(initial_cash)
         self._rng = random.Random(seed)
         self._positions: dict[str, dict[str, float | int | str]] = {}
-        self._orders: list[OrderRecord] = []
+        self._orders: deque[OrderRecord] = deque(maxlen=200)
         self._candles: dict[str, list[Candle]] = {}
         self._quotes: dict[str, QuoteTick] = {}
         self._meta: dict[str, tuple[str, str]] = {}
         self._seed_market_data()
 
     def _seed_market_data(self) -> None:
-        dates = _generate_trading_dates(240)
+        dates = _generate_trading_dates(SEED_TRADING_DAYS)
         for idx, (symbol, name, market, base_price, vol) in enumerate(SEEDED_STOCKS):
             self._meta[symbol] = (name, market)
             price = base_price * 0.88
             candles: list[Candle] = []
             for day_i, dt in enumerate(dates):
-                # Deterministic wave + noise so SMA/RSI strategies produce meaningful signals
                 cycle = 0.0045 * math.sin((day_i + idx * 7) / 9.5)
                 drift = 0.0005 + cycle + self._rng.gauss(0.0, vol * 0.65)
                 open_p = _round_krx_tick(price)
@@ -102,7 +104,9 @@ class PaperBroker(BrokerClient):
                 intraday_span = abs(self._rng.gauss(0.012, 0.005))
                 high_p = _round_krx_tick(max(open_p, close_p) * (1.0 + intraday_span))
                 low_p = _round_krx_tick(min(open_p, close_p) * (1.0 - intraday_span * 0.9))
-                volume = int(800_000 + abs(drift) * 45_000_000 + self._rng.randint(50_000, 350_000))
+                volume = int(
+                    800_000 + abs(drift) * 45_000_000 + self._rng.randint(50_000, 350_000)
+                )
                 candles.append(
                     Candle(
                         date=dt,
@@ -132,8 +136,9 @@ class PaperBroker(BrokerClient):
     def _ensure_symbol(self, symbol: str) -> None:
         if symbol in self._quotes:
             return
-        # Allow arbitrary valid 6-digit KRX codes deterministically on demand
-        dates = _generate_trading_dates(240)
+        if not (len(symbol) == 6 and symbol.isdigit()):
+            raise ValueError(f"Invalid 6-digit KRX symbol: {symbol}")
+        dates = _generate_trading_dates(SEED_TRADING_DAYS)
         local_rng = random.Random(int(symbol))
         price = _round_krx_tick(local_rng.uniform(15_000, 120_000))
         candles: list[Candle] = []
@@ -146,8 +151,8 @@ class PaperBroker(BrokerClient):
                 Candle(
                     date=dt,
                     open=open_p,
-                    high=high_p,
-                    low=low_p,
+                    high=max(high_p, open_p, close_p),
+                    low=min(low_p, open_p, close_p),
                     close=close_p,
                     volume=local_rng.randint(100_000, 900_000),
                 )
@@ -212,8 +217,8 @@ class PaperBroker(BrokerClient):
                 continue
             avg_price = float(raw["avg_price"])
             cur_price = self.get_quote(symbol).price
-            mkt_val = qty * cur_price
-            unrealized = (cur_price - avg_price) * qty
+            mkt_val = round(qty * cur_price, 2)
+            unrealized = round((cur_price - avg_price) * qty, 2)
             ret_pct = ((cur_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
             total_market_value += mkt_val
             total_unrealized += unrealized
@@ -224,14 +229,15 @@ class PaperBroker(BrokerClient):
                     quantity=qty,
                     avg_price=round(avg_price, 2),
                     current_price=cur_price,
-                    market_value=round(mkt_val, 2),
-                    unrealized_pnl=round(unrealized, 2),
+                    market_value=mkt_val,
+                    unrealized_pnl=unrealized,
                     return_pct=round(ret_pct, 2),
                 )
             )
 
-        total_equity = self._cash + total_market_value
-        daily_pnl = total_equity - self._daily_start_equity
+        cash_rounded = round(self._cash, 2)
+        total_equity = round(cash_rounded + total_market_value, 2)
+        daily_pnl = round(total_equity - self._daily_start_equity, 2)
         daily_pnl_pct = (
             (daily_pnl / self._daily_start_equity * 100.0)
             if self._daily_start_equity > 0
@@ -239,10 +245,10 @@ class PaperBroker(BrokerClient):
         )
         return AccountSummary(
             account_no=self._account_no,
-            cash=round(self._cash, 2),
-            total_equity=round(total_equity, 2),
+            cash=cash_rounded,
+            total_equity=total_equity,
             daily_start_equity=round(self._daily_start_equity, 2),
-            daily_pnl=round(daily_pnl, 2),
+            daily_pnl=daily_pnl,
             daily_pnl_pct=round(daily_pnl_pct, 2),
             unrealized_pnl=round(total_unrealized, 2),
             positions=positions,
@@ -257,11 +263,44 @@ class PaperBroker(BrokerClient):
     async def place_order(self, order: OrderRequest) -> OrderRecord:
         self._ensure_symbol(order.symbol)
         quote = self.get_quote(order.symbol)
-        fill_price = (
-            float(order.price)
-            if order.order_type == OrderType.LIMIT and order.price is not None
-            else quote.price
-        )
+
+        if order.order_type == OrderType.LIMIT:
+            assert order.price is not None
+            is_marketable = (
+                (order.side == OrderSide.BUY and order.price >= quote.price)
+                or (order.side == OrderSide.SELL and order.price <= quote.price)
+            )
+            if not is_marketable:
+                # Validate affordability/shares before resting OPEN limit order
+                if order.side == OrderSide.BUY and order.price * order.quantity > self._cash:
+                    raise InsufficientFundsError("Insufficient paper cash for resting limit order.")
+                if order.side == OrderSide.SELL:
+                    pos = self._positions.get(order.symbol)
+                    held_qty = int(pos["quantity"]) if pos else 0
+                    if order.quantity > held_qty:
+                        raise InsufficientSharesError(
+                            f"Insufficient shares for {order.symbol}: "
+                            f"need {order.quantity}, held {held_qty}"
+                        )
+                record = OrderRecord(
+                    order_id=f"PPR-{uuid4().hex[:8].upper()}",
+                    client_order_id=order.client_order_id,
+                    symbol=order.symbol,
+                    symbol_name=quote.name,
+                    side=order.side,
+                    order_type=order.order_type,
+                    quantity=order.quantity,
+                    requested_price=order.price,
+                    filled_price=0.0,
+                    status=OrderStatus.OPEN,
+                    message="Resting limit order accepted (awaiting market match)",
+                )
+                self._orders.appendleft(record)
+                return record
+            fill_price = quote.price
+        else:
+            fill_price = quote.price
+
         notional = fill_price * order.quantity
 
         if order.side == OrderSide.BUY:
@@ -314,7 +353,7 @@ class PaperBroker(BrokerClient):
             status=OrderStatus.FILLED,
             message="Paper order filled immediately",
         )
-        self._orders.insert(0, record)
+        self._orders.appendleft(record)
         return record
 
     async def cancel_order(
