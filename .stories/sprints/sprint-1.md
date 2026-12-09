@@ -12,6 +12,6 @@
 | kiwoom-auto-trader-1 | Kiwoom REST/WS Adapter, Rate Limiter, and Paper Broker | 3 | done |
 | kiwoom-auto-trader-2 | Pre-Trade Risk Guard, Kill-Switch, and Strategy/Backtest Engine | 3 | done |
 | kiwoom-auto-trader-3 | FastAPI Server, Auto-Trader Loop, and Live WebSocket Stream | 3 | done |
-| kiwoom-auto-trader-4 | Next.js Web Trading Dashboard & Backtesting UI | 5 | todo |
+| kiwoom-auto-trader-4 | Next.js Web Trading Dashboard & Backtesting UI | 5 | done |
 
 ## Total Points: 14

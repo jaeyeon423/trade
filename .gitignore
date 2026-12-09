@@ -15,6 +15,7 @@ frontend/.next/
 frontend/out/
 frontend/coverage/
 frontend/tsconfig.tsbuildinfo
+frontend/next-env.d.ts
 
 # Environment & Secrets
 .env
