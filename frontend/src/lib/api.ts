@@ -9,7 +9,11 @@ import type {
   OrderRecord,
   OrderRequestPayload,
   RiskStatus,
+  StrategyCompareRequestPayload,
+  StrategyCompareResult,
   SymbolInfo,
+  WalkForwardRequestPayload,
+  WalkForwardResult,
 } from "@/lib/types";
 
 const REQUEST_TIMEOUT_MS = 25_000;
@@ -162,6 +166,16 @@ export const tradingApi = {
     apiRequest<BotStatus>("/api/v1/bot/evaluate-once", { method: "POST" }),
   runBacktest: (payload: BacktestRequestPayload) =>
     apiRequest<BacktestResult>("/api/v1/backtest", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runWalkForward: (payload: WalkForwardRequestPayload) =>
+    apiRequest<WalkForwardResult>("/api/v1/backtest/walk-forward", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  compareStrategies: (payload: StrategyCompareRequestPayload) =>
+    apiRequest<StrategyCompareResult>("/api/v1/backtest/compare", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

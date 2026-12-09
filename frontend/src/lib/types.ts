@@ -1,7 +1,11 @@
 export type OrderSide = "BUY" | "SELL";
 export type OrderType = "LIMIT" | "MARKET";
 export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED" | "REJECTED";
-export type StrategyName = "sma_crossover" | "rsi_mean_reversion";
+export type StrategyName =
+  | "sma_crossover"
+  | "rsi_mean_reversion"
+  | "volatility_breakout"
+  | "dual_momentum";
 
 export interface QuoteTick {
   symbol: string;
@@ -101,6 +105,10 @@ export interface BotStatus {
   symbols: string[];
   order_qty: number;
   interval_seconds: number;
+  use_regime_filter?: boolean;
+  stop_loss_atr_mult?: number;
+  trailing_stop_atr_mult?: number;
+  target_volatility_pct?: number;
   last_evaluated_at: string | null;
   recent_events: BotEvaluationEvent[];
 }
@@ -115,6 +123,14 @@ export interface BotStartPayload {
   rsi_period: number;
   rsi_oversold: number;
   rsi_overbought: number;
+  breakout_k?: number;
+  use_noise_filter?: boolean;
+  momentum_window?: number;
+  trend_ma_window?: number;
+  use_regime_filter?: boolean;
+  stop_loss_atr_mult?: number;
+  trailing_stop_atr_mult?: number;
+  target_volatility_pct?: number;
 }
 
 export interface BacktestRequestPayload {
@@ -127,6 +143,14 @@ export interface BacktestRequestPayload {
   rsi_period: number;
   rsi_oversold: number;
   rsi_overbought: number;
+  breakout_k?: number;
+  use_noise_filter?: boolean;
+  momentum_window?: number;
+  trend_ma_window?: number;
+  use_regime_filter?: boolean;
+  stop_loss_atr_mult?: number;
+  trailing_stop_atr_mult?: number;
+  target_volatility_pct?: number;
   commission_rate: number;
   sell_tax_rate: number;
   slippage_bps: number;
@@ -136,6 +160,7 @@ export interface EquityPoint {
   date: string;
   equity: number;
   drawdown_pct: number;
+  benchmark_equity?: number | null;
 }
 
 export interface BacktestTrade {
@@ -146,6 +171,7 @@ export interface BacktestTrade {
   quantity: number;
   pnl: number;
   return_pct: number;
+  exit_reason?: string;
 }
 
 export interface BacktestResult {
@@ -154,13 +180,96 @@ export interface BacktestResult {
   initial_capital: number;
   final_equity: number;
   total_return_pct: number;
+  benchmark_return_pct?: number;
+  excess_return_pct?: number;
   cagr_pct: number;
   max_drawdown_pct: number;
   sharpe_ratio: number;
+  calmar_ratio?: number;
+  profit_factor?: number;
   win_rate_pct: number;
+  avg_win_pct?: number;
+  avg_loss_pct?: number;
+  expectancy_pct?: number;
   total_trades: number;
+  stopped_out_trades?: number;
   equity_curve: EquityPoint[];
   trades: BacktestTrade[];
+}
+
+export interface WalkForwardRequestPayload extends BacktestRequestPayload {
+  n_splits?: number;
+}
+
+export interface WalkForwardFold {
+  fold: number;
+  train_start: string;
+  train_end: string;
+  test_start: string;
+  test_end: string;
+  selected_params: Record<string, number | boolean>;
+  in_sample_return_pct: number;
+  in_sample_sharpe: number;
+  out_of_sample_return_pct: number;
+  out_of_sample_benchmark_pct: number;
+  out_of_sample_sharpe: number;
+  out_of_sample_mdd_pct: number;
+  out_of_sample_trades: number;
+}
+
+export interface WalkForwardResult {
+  symbol: string;
+  strategy: StrategyName;
+  n_splits: number;
+  avg_in_sample_sharpe: number;
+  avg_out_of_sample_sharpe: number;
+  combined_oos_return_pct: number;
+  combined_oos_benchmark_pct: number;
+  combined_oos_excess_pct: number;
+  worst_oos_mdd_pct: number;
+  total_oos_trades: number;
+  overfit_risk: "LOW" | "MODERATE" | "HIGH";
+  verdict_summary: string;
+  folds: WalkForwardFold[];
+}
+
+export interface StrategyCompareRequestPayload {
+  symbol: string;
+  days: number;
+  initial_capital: number;
+  use_regime_filter: boolean;
+  stop_loss_atr_mult: number;
+  trailing_stop_atr_mult: number;
+  target_volatility_pct: number;
+  commission_rate: number;
+  sell_tax_rate: number;
+  slippage_bps: number;
+}
+
+export interface StrategyCompareEntry {
+  strategy: StrategyName;
+  label: string;
+  total_return_pct: number;
+  benchmark_return_pct: number;
+  excess_return_pct: number;
+  cagr_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number;
+  calmar_ratio: number;
+  profit_factor: number;
+  win_rate_pct: number;
+  expectancy_pct: number;
+  total_trades: number;
+  stopped_out_trades: number;
+  score: number;
+}
+
+export interface StrategyCompareResult {
+  symbol: string;
+  days: number;
+  benchmark_return_pct: number;
+  recommended_strategy: StrategyName;
+  entries: StrategyCompareEntry[];
 }
 
 export interface HealthResponse {

@@ -37,6 +37,8 @@ class OrderStatus(StrEnum):
 class StrategyName(StrEnum):
     SMA_CROSSOVER = "sma_crossover"
     RSI_MEAN_REVERSION = "rsi_mean_reversion"
+    VOLATILITY_BREAKOUT = "volatility_breakout"
+    DUAL_MOMENTUM = "dual_momentum"
 
 
 class OrderRequest(BaseModel):
@@ -146,6 +148,14 @@ class BotStartRequest(BaseModel):
     rsi_period: int = Field(default=14, ge=2, le=100)
     rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0, allow_inf_nan=False)
     rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0, allow_inf_nan=False)
+    breakout_k: float = Field(default=0.5, ge=0.1, le=1.5, allow_inf_nan=False)
+    use_noise_filter: bool = True
+    momentum_window: int = Field(default=60, ge=10, le=250)
+    trend_ma_window: int = Field(default=60, ge=5, le=250)
+    use_regime_filter: bool = False
+    stop_loss_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    trailing_stop_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    target_volatility_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
 
     @field_validator("symbols")
     @classmethod
@@ -184,6 +194,10 @@ class BotStatus(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     order_qty: int = 5
     interval_seconds: float = 5.0
+    use_regime_filter: bool = False
+    stop_loss_atr_mult: float = 0.0
+    trailing_stop_atr_mult: float = 0.0
+    target_volatility_pct: float = 0.0
     last_evaluated_at: str | None = None
     recent_events: list[BotEvaluationEvent] = Field(default_factory=list)
 
@@ -198,6 +212,14 @@ class BacktestRequest(BaseModel):
     rsi_period: int = Field(default=14, ge=2, le=100)
     rsi_oversold: float = Field(default=30.0, gt=0.0, lt=50.0, allow_inf_nan=False)
     rsi_overbought: float = Field(default=70.0, gt=50.0, lt=100.0, allow_inf_nan=False)
+    breakout_k: float = Field(default=0.5, ge=0.1, le=1.5, allow_inf_nan=False)
+    use_noise_filter: bool = True
+    momentum_window: int = Field(default=60, ge=10, le=250)
+    trend_ma_window: int = Field(default=60, ge=5, le=250)
+    use_regime_filter: bool = False
+    stop_loss_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    trailing_stop_atr_mult: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    target_volatility_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
     commission_rate: float = Field(default=0.00015, ge=0.0, le=0.05, allow_inf_nan=False)
     sell_tax_rate: float = Field(default=0.0015, ge=0.0, le=0.05, allow_inf_nan=False)
     slippage_bps: float = Field(default=5.0, ge=0.0, le=200.0, allow_inf_nan=False)
@@ -215,6 +237,7 @@ class EquityPoint(BaseModel):
     date: str
     equity: float
     drawdown_pct: float
+    benchmark_equity: float | None = None
 
 
 class BacktestTrade(BaseModel):
@@ -225,6 +248,7 @@ class BacktestTrade(BaseModel):
     quantity: int
     pnl: float
     return_pct: float
+    exit_reason: str = "SIGNAL"
 
 
 class BacktestResult(BaseModel):
@@ -233,13 +257,96 @@ class BacktestResult(BaseModel):
     initial_capital: float
     final_equity: float
     total_return_pct: float
+    benchmark_return_pct: float = 0.0
+    excess_return_pct: float = 0.0
     cagr_pct: float
     max_drawdown_pct: float
     sharpe_ratio: float
+    calmar_ratio: float = 0.0
+    profit_factor: float = 0.0
     win_rate_pct: float
+    avg_win_pct: float = 0.0
+    avg_loss_pct: float = 0.0
+    expectancy_pct: float = 0.0
     total_trades: int
+    stopped_out_trades: int = 0
     equity_curve: list[EquityPoint]
     trades: list[BacktestTrade]
+
+
+class WalkForwardRequest(BacktestRequest):
+    n_splits: int = Field(default=3, ge=2, le=5)
+
+
+class WalkForwardFold(BaseModel):
+    fold: int
+    train_start: str
+    train_end: str
+    test_start: str
+    test_end: str
+    selected_params: dict[str, float | int | bool]
+    in_sample_return_pct: float
+    in_sample_sharpe: float
+    out_of_sample_return_pct: float
+    out_of_sample_benchmark_pct: float
+    out_of_sample_sharpe: float
+    out_of_sample_mdd_pct: float
+    out_of_sample_trades: int
+
+
+class WalkForwardResult(BaseModel):
+    symbol: str
+    strategy: StrategyName
+    n_splits: int
+    avg_in_sample_sharpe: float
+    avg_out_of_sample_sharpe: float
+    combined_oos_return_pct: float
+    combined_oos_benchmark_pct: float
+    combined_oos_excess_pct: float
+    worst_oos_mdd_pct: float
+    total_oos_trades: int
+    overfit_risk: Literal["LOW", "MODERATE", "HIGH"]
+    verdict_summary: str
+    folds: list[WalkForwardFold]
+
+
+class StrategyCompareRequest(BaseModel):
+    symbol: str = Field(default="005930", pattern=r"^\d{6}$")
+    days: int = Field(default=240, ge=60, le=500)
+    initial_capital: float = Field(default=10_000_000.0, gt=0, allow_inf_nan=False)
+    use_regime_filter: bool = True
+    stop_loss_atr_mult: float = Field(default=2.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    trailing_stop_atr_mult: float = Field(default=2.5, ge=0.0, le=10.0, allow_inf_nan=False)
+    target_volatility_pct: float = Field(default=15.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    commission_rate: float = Field(default=0.00015, ge=0.0, le=0.05, allow_inf_nan=False)
+    sell_tax_rate: float = Field(default=0.0015, ge=0.0, le=0.05, allow_inf_nan=False)
+    slippage_bps: float = Field(default=5.0, ge=0.0, le=200.0, allow_inf_nan=False)
+
+
+class StrategyCompareEntry(BaseModel):
+    strategy: StrategyName
+    label: str
+    total_return_pct: float
+    benchmark_return_pct: float
+    excess_return_pct: float
+    cagr_pct: float
+    max_drawdown_pct: float
+    sharpe_ratio: float
+    calmar_ratio: float
+    profit_factor: float
+    win_rate_pct: float
+    expectancy_pct: float
+    total_trades: int
+    stopped_out_trades: int
+    score: float
+
+
+class StrategyCompareResult(BaseModel):
+    symbol: str
+    days: int
+    benchmark_return_pct: float
+    recommended_strategy: StrategyName
+    entries: list[StrategyCompareEntry]
 
 
 class HealthResponse(BaseModel):

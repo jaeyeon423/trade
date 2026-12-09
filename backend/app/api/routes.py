@@ -26,7 +26,11 @@ from app.models.schemas import (
     OrderRequest,
     OrderType,
     RiskStatus,
+    StrategyCompareRequest,
+    StrategyCompareResult,
     SymbolInfo,
+    WalkForwardRequest,
+    WalkForwardResult,
 )
 from app.risk.manager import DuplicateOrderError, RiskViolationError
 from app.strategies.indicators import compute_rsi, compute_sma
@@ -291,17 +295,53 @@ async def run_backtest(
     payload: BacktestRequest,
     container: AppContainer = Depends(get_container),
 ) -> BacktestResult:
+    df = await _load_backtest_df(container, payload.symbol, payload.days)
     try:
-        candles = await container.broker.get_daily_candles(payload.symbol, days=payload.days)
+        return container.backtester.run(df, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/backtest/walk-forward",
+    response_model=WalkForwardResult,
+    dependencies=[Depends(require_api_auth)],
+)
+async def run_walk_forward(
+    payload: WalkForwardRequest,
+    container: AppContainer = Depends(get_container),
+) -> WalkForwardResult:
+    df = await _load_backtest_df(container, payload.symbol, payload.days)
+    try:
+        return container.backtester.run_walk_forward(df, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/backtest/compare",
+    response_model=StrategyCompareResult,
+    dependencies=[Depends(require_api_auth)],
+)
+async def compare_strategies(
+    payload: StrategyCompareRequest,
+    container: AppContainer = Depends(get_container),
+) -> StrategyCompareResult:
+    df = await _load_backtest_df(container, payload.symbol, payload.days)
+    try:
+        return container.backtester.compare_strategies(df, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+async def _load_backtest_df(container: AppContainer, symbol: str, days: int) -> pd.DataFrame:
+    try:
+        candles = await container.broker.get_daily_candles(symbol, days=days)
     except (BrokerError, LiveTradingDisabledError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     if not candles:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No candle data available for {payload.symbol}",
+            detail=f"No candle data available for {symbol}",
         )
-    df = pd.DataFrame([c.model_dump() for c in candles])
-    try:
-        return container.backtester.run(df, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return pd.DataFrame([c.model_dump() for c in candles])

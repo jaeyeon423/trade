@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 
 import { AccountOverview } from "@/components/AccountOverview";
-import { BacktestPanel } from "@/components/BacktestPanel";
+import { BacktestPanel, type AppliedBotConfig } from "@/components/BacktestPanel";
 import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
@@ -20,8 +20,12 @@ import type {
   OrderRecord,
   OrderRequestPayload,
   RiskStatus,
+  StrategyCompareRequestPayload,
+  StrategyCompareResult,
   StrategyName,
   SymbolInfo,
+  WalkForwardRequestPayload,
+  WalkForwardResult,
 } from "@/lib/types";
 
 function isValidSnapshot(value: unknown): value is LiveSnapshotMessage {
@@ -57,8 +61,14 @@ export default function DashboardPage() {
   const [backendError, setBackendError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [backtestResult, setBacktestResult] = useState<BacktestResult | null>(null);
+  const [walkForwardResult, setWalkForwardResult] = useState<WalkForwardResult | null>(null);
+  const [compareResult, setCompareResult] = useState<StrategyCompareResult | null>(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
-  const [botStrategy, setBotStrategy] = useState<StrategyName>("sma_crossover");
+  const [botStrategy, setBotStrategy] = useState<StrategyName>("volatility_breakout");
+  const [botRegimeFilter, setBotRegimeFilter] = useState(true);
+  const [botStopLossAtr, setBotStopLossAtr] = useState(2.0);
+  const [botTrailingAtr, setBotTrailingAtr] = useState(2.5);
+  const [botTargetVol, setBotTargetVol] = useState(15);
 
   const selectedSymbolRef = useRef(selectedSymbol);
   selectedSymbolRef.current = selectedSymbol;
@@ -249,6 +259,14 @@ export default function DashboardPage() {
           rsi_period: 14,
           rsi_oversold: 30,
           rsi_overbought: 70,
+          breakout_k: 0.5,
+          use_noise_filter: true,
+          momentum_window: 60,
+          trend_ma_window: 60,
+          use_regime_filter: botRegimeFilter,
+          stop_loss_atr_mult: botStopLossAtr,
+          trailing_stop_atr_mult: botTrailingAtr,
+          target_volatility_pct: botTargetVol,
         });
         setBot(started);
       }
@@ -287,6 +305,36 @@ export default function DashboardPage() {
     } finally {
       setBacktestLoading(false);
     }
+  };
+
+  const handleRunWalkForward = async (payload: WalkForwardRequestPayload) => {
+    setBacktestLoading(true);
+    try {
+      const res = await tradingApi.runWalkForward(payload);
+      setWalkForwardResult(res);
+      return res;
+    } finally {
+      setBacktestLoading(false);
+    }
+  };
+
+  const handleCompareStrategies = async (payload: StrategyCompareRequestPayload) => {
+    setBacktestLoading(true);
+    try {
+      const res = await tradingApi.compareStrategies(payload);
+      setCompareResult(res);
+      return res;
+    } finally {
+      setBacktestLoading(false);
+    }
+  };
+
+  const handleApplyStrategyToBot = (cfg: AppliedBotConfig) => {
+    setBotStrategy(cfg.strategy);
+    setBotRegimeFilter(cfg.use_regime_filter);
+    setBotStopLossAtr(cfg.stop_loss_atr_mult);
+    setBotTrailingAtr(cfg.trailing_stop_atr_mult);
+    setBotTargetVol(cfg.target_volatility_pct);
   };
 
   const selectedName =
@@ -350,13 +398,26 @@ export default function DashboardPage() {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300">
+                      {botRegimeFilter ? "하락장 필터 ON" : "하락장 필터 OFF"} · ATR 손절{" "}
+                      {botStopLossAtr}x / 트레일 {botTrailingAtr}x
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBotRegimeFilter((prev) => !prev)}
+                      className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                    >
+                      하락장 필터 {botRegimeFilter ? "끄기" : "켜기"}
+                    </button>
                     <select
                       aria-label="자동매매 전략"
                       value={botStrategy}
                       onChange={(e) => setBotStrategy(e.target.value as StrategyName)}
                       className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
                     >
+                      <option value="volatility_breakout">변동성 돌파 (노이즈 필터)</option>
+                      <option value="dual_momentum">듀얼 모멘텀 (추세 필터)</option>
                       <option value="sma_crossover">SMA 크로스오버</option>
                       <option value="rsi_mean_reversion">RSI 평균회귀</option>
                     </select>
@@ -412,8 +473,13 @@ export default function DashboardPage() {
             symbols={symbols}
             defaultSymbol={selectedSymbol}
             result={backtestResult}
+            walkForwardResult={walkForwardResult}
+            compareResult={compareResult}
             loading={backtestLoading}
             onRunBacktest={handleRunBacktest}
+            onRunWalkForward={handleRunWalkForward}
+            onCompareStrategies={handleCompareStrategies}
+            onApplyStrategy={handleApplyStrategyToBot}
           />
         )}
       </main>

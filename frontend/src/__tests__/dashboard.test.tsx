@@ -7,7 +7,14 @@ import { OrderPanel } from "@/components/OrderPanel";
 import { PriceChart } from "@/components/PriceChart";
 import { StatusHeader } from "@/components/StatusHeader";
 import { formatKRW, formatSignedPct, isValidKrxSymbol } from "@/lib/format";
-import type { AccountSummary, BacktestResult, Candle, SymbolInfo } from "@/lib/types";
+import type {
+  AccountSummary,
+  BacktestResult,
+  Candle,
+  StrategyCompareResult,
+  SymbolInfo,
+  WalkForwardResult,
+} from "@/lib/types";
 
 const SAMPLE_SYMBOLS: SymbolInfo[] = [
   {
@@ -248,6 +255,107 @@ describe("BacktestPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /백테스트 실행/i }));
     await waitFor(() => {
       expect(onRunBacktest).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("renders Walk-Forward overfitting verdict and 4-strategy comparison apply action", async () => {
+    const mockWf: WalkForwardResult = {
+      symbol: "005930",
+      strategy: "volatility_breakout",
+      n_splits: 3,
+      avg_in_sample_sharpe: 1.4,
+      avg_out_of_sample_sharpe: 0.95,
+      combined_oos_return_pct: 11.2,
+      combined_oos_benchmark_pct: 4.5,
+      combined_oos_excess_pct: 6.7,
+      worst_oos_mdd_pct: 5.4,
+      total_oos_trades: 9,
+      overfit_risk: "LOW",
+      verdict_summary: "표본 외(OOS) 검증 통과",
+      folds: [
+        {
+          fold: 1,
+          train_start: "2026-01-01",
+          train_end: "2026-06-01",
+          test_start: "2026-06-02",
+          test_end: "2026-08-01",
+          selected_params: { breakout_k: 0.5 },
+          in_sample_return_pct: 10.2,
+          in_sample_sharpe: 1.4,
+          out_of_sample_return_pct: 4.1,
+          out_of_sample_benchmark_pct: 1.5,
+          out_of_sample_sharpe: 0.95,
+          out_of_sample_mdd_pct: 3.2,
+          out_of_sample_trades: 3,
+        },
+      ],
+    };
+    const mockCompare: StrategyCompareResult = {
+      symbol: "005930",
+      days: 240,
+      benchmark_return_pct: 4.5,
+      recommended_strategy: "volatility_breakout",
+      entries: [
+        {
+          strategy: "volatility_breakout",
+          label: "변동성 돌파 + 노이즈 필터",
+          total_return_pct: 14.2,
+          benchmark_return_pct: 4.5,
+          excess_return_pct: 9.7,
+          cagr_pct: 15.0,
+          max_drawdown_pct: 4.1,
+          sharpe_ratio: 1.55,
+          calmar_ratio: 3.65,
+          profit_factor: 2.3,
+          win_rate_pct: 62.5,
+          expectancy_pct: 1.8,
+          total_trades: 8,
+          stopped_out_trades: 1,
+          score: 1.81,
+        },
+      ],
+    };
+
+    const onRunWalkForward = vi.fn().mockResolvedValue(mockWf);
+    const onCompareStrategies = vi.fn().mockResolvedValue(mockCompare);
+    const onApplyStrategy = vi.fn();
+
+    render(
+      <BacktestPanel
+        symbols={SAMPLE_SYMBOLS}
+        defaultSymbol="005930"
+        result={null}
+        walkForwardResult={mockWf}
+        compareResult={mockCompare}
+        loading={false}
+        onRunBacktest={vi.fn()}
+        onRunWalkForward={onRunWalkForward}
+        onCompareStrategies={onCompareStrategies}
+        onApplyStrategy={onApplyStrategy}
+      />
+    );
+
+    expect(screen.getByText(/과최적화 위험 낮음 \(LOW\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/표본 외\(OOS\) 검증 통과/i)).toBeInTheDocument();
+    expect(screen.getByText("변동성 돌파 + 노이즈 필터")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Walk-Forward 검증/i }));
+    await waitFor(() => {
+      expect(onRunWalkForward).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /4개 전략 비교/i }));
+    await waitFor(() => {
+      expect(onCompareStrategies).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /봇에 적용/i }));
+    expect(onApplyStrategy).toHaveBeenCalledWith({
+      strategy: "volatility_breakout",
+      use_regime_filter: true,
+      stop_loss_atr_mult: 2,
+      trailing_stop_atr_mult: 2.5,
+      target_volatility_pct: 15,
     });
   });
 });

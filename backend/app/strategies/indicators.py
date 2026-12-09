@@ -47,3 +47,56 @@ def compute_bollinger_bands(
     upper = mid + num_std * std
     lower = mid - num_std * std
     return upper, mid, lower
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Compute Wilder Average True Range (ATR) using high, low, and close."""
+    if period <= 0:
+        raise ValueError("period must be positive")
+    required = {"high", "low", "close"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"DataFrame missing required ATR columns: {sorted(missing)}")
+
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+    prev_close = close.shift(1)
+
+    tr_components = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    )
+    true_range = tr_components.max(axis=1)
+    return true_range.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+
+
+def compute_noise_ratio(df: pd.DataFrame, window: int = 20) -> pd.Series:
+    """Compute rolling candlestick noise ratio (1 - |close - open| / (high - low))."""
+    if window <= 0:
+        raise ValueError("window must be positive")
+    required = {"open", "high", "low", "close"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"DataFrame missing required noise ratio columns: {sorted(missing)}")
+
+    open_p = df["open"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+
+    candle_range = (high - low).replace(0.0, np.nan)
+    daily_noise = 1.0 - (close - open_p).abs() / candle_range
+    daily_noise = daily_noise.fillna(0.5).clip(lower=0.0, upper=1.0)
+    return daily_noise.rolling(window=window, min_periods=min(window, 5)).mean()
+
+
+def compute_momentum_return(series: pd.Series, window: int = 60) -> pd.Series:
+    """Compute trailing lookback return over `window` bars."""
+    if window <= 0:
+        raise ValueError("window must be positive")
+    return series.astype(float).pct_change(periods=window)

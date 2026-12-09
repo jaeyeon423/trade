@@ -1,30 +1,32 @@
-"""Async automated trading engine evaluating watchlist signals through RiskManager."""
+"""Async automated trading engine evaluating watchlist signals and risk defense."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+import math
 from collections import deque
 from uuid import uuid4
 
 import pandas as pd
 
+from app.backtest.engine import create_strategy
 from app.broker.base import BrokerClient, BrokerError
 from app.models.schemas import (
+    AccountSummary,
     BotEvaluationEvent,
     BotStartRequest,
     BotStatus,
+    OrderRecord,
     OrderRequest,
     OrderSide,
     OrderType,
-    StrategyName,
     utc_now_iso,
 )
 from app.risk.manager import RiskManager, RiskViolationError
 from app.strategies.base import BaseStrategy
-from app.strategies.rsi_mean_reversion import RsiMeanReversionStrategy
-from app.strategies.sma_crossover import SmaCrossoverStrategy
+from app.strategies.indicators import compute_atr, compute_sma
 
 logger = logging.getLogger(__name__)
 
@@ -49,19 +51,11 @@ class AutoTrader:
         self._task: asyncio.Task[None] | None = None
         self._last_evaluated_at: str | None = None
         self._recent_events: deque[BotEvaluationEvent] = deque(maxlen=50)
+        self._position_peaks: dict[str, float] = {}
 
     @staticmethod
     def _build_strategy_for(config: BotStartRequest) -> BaseStrategy:
-        if config.strategy == StrategyName.SMA_CROSSOVER:
-            return SmaCrossoverStrategy(
-                short_window=config.short_window,
-                long_window=config.long_window,
-            )
-        return RsiMeanReversionStrategy(
-            period=config.rsi_period,
-            oversold=config.rsi_oversold,
-            overbought=config.rsi_overbought,
-        )
+        return create_strategy(config)
 
     def _record_event(self, event: BotEvaluationEvent) -> None:
         self._recent_events.appendleft(event)
@@ -73,6 +67,10 @@ class AutoTrader:
             symbols=list(self._config.symbols),
             order_qty=self._config.order_qty,
             interval_seconds=self._config.interval_seconds,
+            use_regime_filter=self._config.use_regime_filter,
+            stop_loss_atr_mult=self._config.stop_loss_atr_mult,
+            trailing_stop_atr_mult=self._config.trailing_stop_atr_mult,
+            target_volatility_pct=self._config.target_volatility_pct,
             last_evaluated_at=self._last_evaluated_at,
             recent_events=list(self._recent_events),
         )
@@ -136,6 +134,55 @@ class AutoTrader:
         finally:
             self._running = False
 
+    async def _submit_risk_checked_order(
+        self,
+        *,
+        symbol: str,
+        side: OrderSide,
+        quantity: int,
+        ref_price: float,
+        account: AccountSummary,
+        open_orders: list[OrderRecord],
+    ) -> OrderRecord:
+        client_order_id = f"bot-{symbol}-{uuid4().hex[:10]}"
+        order = OrderRequest(
+            symbol=symbol,
+            side=side,
+            order_type=OrderType.MARKET,
+            quantity=quantity,
+            client_order_id=client_order_id,
+        )
+        self._risk.validate_order(
+            order,
+            reference_price=ref_price,
+            account=account,
+            open_orders=open_orders,
+        )
+        self._risk.record_client_order_id(client_order_id)
+        try:
+            return await self._broker.place_order(order)
+        except Exception:
+            self._risk.release_client_order_id(client_order_id)
+            raise
+
+    @staticmethod
+    def _compute_vol_scaled_qty(df: pd.DataFrame, config: BotStartRequest) -> int:
+        if config.target_volatility_pct <= 0:
+            return config.order_qty
+        vol_series = df["close"].astype(float).pct_change().rolling(
+            20, min_periods=10
+        ).std(ddof=1) * math.sqrt(252.0)
+        latest_vol = (
+            float(vol_series.iloc[-1])
+            if pd.notna(vol_series.iloc[-1]) and float(vol_series.iloc[-1]) > 0
+            else 0.25
+        )
+        scale = min(
+            1.0,
+            max(0.15, (config.target_volatility_pct / 100.0) / max(latest_vol, 0.05)),
+        )
+        return max(1, min(config.order_qty, int(round(config.order_qty * scale))))
+
     async def evaluate_once(self) -> BotStatus:
         """Run one evaluation pass across all configured symbols."""
         async with self._eval_lock:
@@ -154,7 +201,13 @@ class AutoTrader:
                 self._last_evaluated_at = utc_now_iso()
                 return self.status()
 
-            lookback = max(60, config.long_window + 10, config.rsi_period + 10)
+            lookback = max(
+                80,
+                config.long_window + 20,
+                config.rsi_period + 20,
+                config.momentum_window + 20,
+                config.trend_ma_window + 20,
+            )
             try:
                 account = await self._broker.get_account_summary()
             except BrokerError as exc:
@@ -188,6 +241,82 @@ class AutoTrader:
                         continue
 
                     df = pd.DataFrame([c.model_dump() for c in candles])
+                    ref_price = float(candles[-1].close)
+
+                    # 1) Check protective ATR Stop-Loss / Trailing Stop before new signals
+                    if config.stop_loss_atr_mult > 0 or config.trailing_stop_atr_mult > 0:
+                        held_pre = next(
+                            (p for p in account.positions if p.symbol == symbol), None
+                        )
+                        if held_pre is None or held_pre.quantity <= 0:
+                            self._position_peaks.pop(symbol, None)
+                        else:
+                            atr_s = compute_atr(df, 14)
+                            atr_val = (
+                                float(atr_s.iloc[-1])
+                                if pd.notna(atr_s.iloc[-1]) and float(atr_s.iloc[-1]) > 0
+                                else ref_price * 0.02
+                            )
+                            peak = max(
+                                self._position_peaks.get(symbol, held_pre.avg_price),
+                                held_pre.avg_price,
+                                ref_price,
+                            )
+                            self._position_peaks[symbol] = peak
+                            hard_stop = (
+                                held_pre.avg_price - config.stop_loss_atr_mult * atr_val
+                                if config.stop_loss_atr_mult > 0
+                                else -1.0
+                            )
+                            trail_stop = (
+                                peak - config.trailing_stop_atr_mult * atr_val
+                                if config.trailing_stop_atr_mult > 0
+                                else -1.0
+                            )
+                            active_stop = max(hard_stop, trail_stop)
+                            if active_stop > 0 and ref_price <= active_stop:
+                                stop_action = (
+                                    "TRAILING_STOP"
+                                    if (
+                                        config.trailing_stop_atr_mult > 0
+                                        and trail_stop >= hard_stop
+                                    )
+                                    else "STOP_LOSS"
+                                )
+                                async with self._order_lock:
+                                    account = await self._broker.get_account_summary()
+                                    open_orders = await self._broker.list_orders()
+                                    held_now = next(
+                                        (p for p in account.positions if p.symbol == symbol),
+                                        None,
+                                    )
+                                    if held_now is not None and held_now.quantity > 0:
+                                        record = await self._submit_risk_checked_order(
+                                            symbol=symbol,
+                                            side=OrderSide.SELL,
+                                            quantity=held_now.quantity,
+                                            ref_price=ref_price,
+                                            account=account,
+                                            open_orders=open_orders,
+                                        )
+                                        account = await self._broker.get_account_summary()
+                                        self._position_peaks.pop(symbol, None)
+                                        self._record_event(
+                                            BotEvaluationEvent(
+                                                symbol=symbol,
+                                                strategy=strategy.name,
+                                                signal=-1,
+                                                action=stop_action,
+                                                detail=(
+                                                    f"{record.order_id} qty={record.quantity} "
+                                                    f"@ {record.filled_price:,.0f} "
+                                                    f"(stop {active_stop:,.0f})"
+                                                ),
+                                            )
+                                        )
+                                continue
+
+                    # 2) Evaluate strategy signal
                     signals = strategy.generate_signals(df)
                     latest_signal = int(signals.iloc[-1])
 
@@ -203,14 +332,31 @@ class AutoTrader:
                         )
                         continue
 
+                    # 3) Downtrend Regime Filter blocks BUY entries below long-term SMA
+                    if latest_signal == 1 and config.use_regime_filter:
+                        regime_sma = compute_sma(df["close"], config.trend_ma_window)
+                        latest_sma = regime_sma.iloc[-1]
+                        if pd.notna(latest_sma) and ref_price < float(latest_sma):
+                            self._record_event(
+                                BotEvaluationEvent(
+                                    symbol=symbol,
+                                    strategy=strategy.name,
+                                    signal=0,
+                                    action="REGIME_BLOCKED",
+                                    detail=(
+                                        f"Close {ref_price:,.0f} < SMA{config.trend_ma_window} "
+                                        f"{float(latest_sma):,.0f}; buy suppressed"
+                                    ),
+                                )
+                            )
+                            continue
+
                     side = OrderSide.BUY if latest_signal == 1 else OrderSide.SELL
                     async with self._order_lock:
                         account = await self._broker.get_account_summary()
                         open_orders = await self._broker.list_orders()
                         held = next((p for p in account.positions if p.symbol == symbol), None)
-                        if side == OrderSide.SELL and (
-                            held is None or held.quantity < config.order_qty
-                        ):
+                        if side == OrderSide.SELL and (held is None or held.quantity <= 0):
                             self._record_event(
                                 BotEvaluationEvent(
                                     symbol=symbol,
@@ -222,28 +368,31 @@ class AutoTrader:
                             )
                             continue
 
-                        ref_price = candles[-1].close
-                        client_order_id = f"bot-{symbol}-{uuid4().hex[:10]}"
-                        order = OrderRequest(
+                        if side == OrderSide.BUY:
+                            qty = self._compute_vol_scaled_qty(df, config)
+                        else:
+                            assert held is not None
+                            qty = min(held.quantity, config.order_qty)
+
+                        record = await self._submit_risk_checked_order(
                             symbol=symbol,
                             side=side,
-                            order_type=OrderType.MARKET,
-                            quantity=config.order_qty,
-                            client_order_id=client_order_id,
-                        )
-                        self._risk.validate_order(
-                            order,
-                            reference_price=ref_price,
+                            quantity=qty,
+                            ref_price=ref_price,
                             account=account,
                             open_orders=open_orders,
                         )
-                        self._risk.record_client_order_id(client_order_id)
-                        try:
-                            record = await self._broker.place_order(order)
-                        except Exception:
-                            self._risk.release_client_order_id(client_order_id)
-                            raise
                         account = await self._broker.get_account_summary()
+                        if side == OrderSide.BUY and record.filled_price > 0:
+                            self._position_peaks[symbol] = max(
+                                self._position_peaks.get(symbol, 0.0), record.filled_price
+                            )
+                        elif side == OrderSide.SELL:
+                            remaining = next(
+                                (p for p in account.positions if p.symbol == symbol), None
+                            )
+                            if remaining is None or remaining.quantity <= 0:
+                                self._position_peaks.pop(symbol, None)
 
                     self._record_event(
                         BotEvaluationEvent(
