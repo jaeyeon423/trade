@@ -431,17 +431,31 @@ def evaluate_symbol_intel(
             f"{sym_news.name} 개별 악재 뉴스({sym_news.sentiment_score:+.2f})"
         )
 
+    strong_rebound_override = intel.regime != "RISK_OFF" and (
+        (sector == "semiconductor" and sox_1d >= 2.5 and sym_news_score >= 0.0)
+        or (
+            sym_news is not None
+            and sym_news.headline_count > 0
+            and sym_news.sentiment_score >= 0.25
+        )
+    )
+    rebound_flow_discount = False
     if (
         flow is not None
         and flow.foreign_net_3d < 0
         and flow.institution_net_3d < 0
         and flow.foreign_net_1d < 0
     ):
-        block_reasons.append("외국인·기관 동반 순매도 지속")
+        if strong_rebound_override:
+            rebound_flow_discount = True
+        else:
+            block_reasons.append("외국인·기관 동반 순매도 지속")
 
     allow_buy = len(block_reasons) == 0
     size_mult = intel.buy_size_multiplier if allow_buy else 0.0
-    if allow_buy and flow is not None:
+    if allow_buy and rebound_flow_discount:
+        size_mult = round(size_mult * 0.5, 2)
+    elif allow_buy and flow is not None:
         if (
             flow.foreign_net_3d > 0
             and flow.institution_net_3d > 0
@@ -486,9 +500,10 @@ def evaluate_symbol_intel(
     else:
         flow_note = f", 수급 {flow.flow_score:+.2f}" if flow is not None else ""
         news_note = f", 종목뉴스 {sym_news_score:+.2f}" if sym_news is not None else ""
+        rebound_note = ", 후행 수급 매도·반등 촉매 비중 0.5x" if rebound_flow_discount else ""
         reason = (
             f"{intel.regime} (종합 {intel.combined_score:+.2f}, 비중 {size_mult:.2f}x"
-            f"{news_note}{flow_note})"
+            f"{news_note}{flow_note}{rebound_note})"
         )
 
     return SymbolIntelDecision(

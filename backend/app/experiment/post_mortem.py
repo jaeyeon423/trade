@@ -71,8 +71,16 @@ def _extract_legacy_factor_scores(rationale: str) -> tuple[float | None, float |
 def _select_executed_action(logs: list[TradeActionLog]) -> tuple[str, float | None]:
     if not logs:
         return "HOLD", None
-    buy_log = next((item for item in logs if item.action == "ORDER_BUY" and item.price > 0), None)
-    entry_price = buy_log.price if buy_log is not None else None
+    buy_logs = [item for item in logs if item.action == "ORDER_BUY" and item.price > 0]
+    entry_price: float | None = None
+    if buy_logs:
+        weighted_qty = sum(item.quantity for item in buy_logs if item.quantity > 0)
+        if weighted_qty > 0:
+            entry_price = sum(
+                item.price * item.quantity for item in buy_logs if item.quantity > 0
+            ) / weighted_qty
+        else:
+            entry_price = buy_logs[0].price
 
     for item in reversed(logs):
         if item.action in _PRIORITY_ACTIONS:
@@ -109,8 +117,12 @@ def _classify_stock_verdict(
 def _diagnose_stock_mismatch(
     *,
     planned_category: Literal["BUY_CANDIDATE", "WATCH", "AVOID_OR_SELL"],
+    executed_action: str = "HOLD",
     verdict: Literal["HIT", "PARTIAL", "MISS_LOSS", "MISS_OPPORTUNITY", "NEUTRAL"],
+    planned_price: float = 0.0,
+    entry_price: float | None = None,
     intraday_return_pct: float,
+    trade_return_pct: float | None = None,
     expected_composite: float,
     buy_threshold: float,
     news_score: float,
@@ -121,6 +133,23 @@ def _diagnose_stock_mismatch(
     intel_eod: GlobalIntelSnapshot,
 ) -> str:
     if verdict == "MISS_LOSS":
+        loss_ret = (
+            trade_return_pct
+            if (executed_action == "ORDER_BUY" and trade_return_pct is not None)
+            else intraday_return_pct
+        )
+        if (
+            executed_action == "ORDER_BUY"
+            and entry_price is not None
+            and planned_price > 0
+            and entry_price > planned_price * 1.015
+        ):
+            chase_pct = (entry_price / planned_price - 1.0) * 100.0
+            return (
+                f"장중 추격 매수 손실 — 장전가({planned_price:,.0f}원) 대비 "
+                f"+{chase_pct:.1f}% 급등한 {entry_price:,.0f}원 매수 후 "
+                f"되돌림({loss_ret:+.2f}%)"
+            )
         if (
             eod_flow is not None
             and morning_flow is not None
@@ -133,21 +162,21 @@ def _diagnose_stock_mismatch(
         if news_score >= 0.15:
             return (
                 f"호재 뉴스 선반영(차익실현) — 장전 뉴스({news_score:+.2f}) 대비 "
-                f"장중 매수세 지속 실패({intraday_return_pct:+.2f}%)"
+                f"장중 매수세 지속 실패({loss_ret:+.2f}%)"
             )
         if global_score < 0 or intel_eod.regime in {"CAUTION", "RISK_OFF"}:
             return (
                 f"글로벌 매크로 역풍({intel_eod.regime}) — "
-                f"대외 경계감으로 상승 탄력 둔화({intraday_return_pct:+.2f}%)"
+                f"대외 경계감으로 상승 탄력 둔화({loss_ret:+.2f}%)"
             )
         if price_score > 0.25:
             return (
                 f"단기 과열 부담 — 20일 단기 점수({price_score:+.2f}) 과열 이후 "
-                f"차익 매물 출회({intraday_return_pct:+.2f}%)"
+                f"차익 매물 출회({loss_ret:+.2f}%)"
             )
         return (
             f"장중 모멘텀 둔화 — 기대 점수({expected_composite:+.2f}) 대비 "
-            f"실제 매수세 유입 부족({intraday_return_pct:+.2f}%)"
+            f"실제 매수세 유입 부족({loss_ret:+.2f}%)"
         )
 
     if verdict == "MISS_OPPORTUNITY":
@@ -189,62 +218,70 @@ def _diagnose_stock_mismatch(
 
 
 def _rebalance_factor_weights(
-    current: dict[str, float], deltas: dict[str, float]
+    current: dict[str, float],
+    deltas: dict[str, float],
+    alignments: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Adjust 4 factor weights within bounds while guaranteeing exact 1.00 sum."""
-    raw = {
-        key: _clamp(current[key] + deltas.get(key, 0.0), *_FACTOR_BOUNDS[key])
+    """Adjust 4 factor weights within bounds while preserving penalized/rewarded shifts."""
+    target = {
+        key: round(_clamp(current[key] + deltas.get(key, 0.0), *_FACTOR_BOUNDS[key]), 2)
         for key in _FACTOR_BOUNDS
     }
+    align_map = alignments or {}
 
-    for _ in range(16):
-        total = sum(raw.values())
-        diff = 1.0 - total
-        if abs(diff) <= 1e-6:
-            break
-        if diff > 0:
-            adjustable = [
-                k for k, v in raw.items() if v < _FACTOR_BOUNDS[k][1] - 1e-6
-            ]
-            headroom = sum(_FACTOR_BOUNDS[k][1] - raw[k] for k in adjustable)
-            if headroom <= 0 or not adjustable:
-                break
-            for k in adjustable:
-                share = (_FACTOR_BOUNDS[k][1] - raw[k]) / headroom
-                raw[k] = min(_FACTOR_BOUNDS[k][1], raw[k] + diff * share)
-        else:
-            adjustable = [
-                k for k, v in raw.items() if v > _FACTOR_BOUNDS[k][0] + 1e-6
-            ]
-            room = sum(raw[k] - _FACTOR_BOUNDS[k][0] for k in adjustable)
-            if room <= 0 or not adjustable:
-                break
-            for k in adjustable:
-                share = (raw[k] - _FACTOR_BOUNDS[k][0]) / room
-                raw[k] = max(_FACTOR_BOUNDS[k][0], raw[k] + diff * share)
-
-    rounded = {k: round(v, 2) for k, v in raw.items()}
-    residual = round(1.0 - sum(rounded.values()), 2)
-    if abs(residual) >= 0.01:
-        step = 0.01 if residual > 0 else -0.01
-        steps_left = int(round(abs(residual) / 0.01))
-        for _ in range(steps_left):
-            candidates = sorted(
-                _FACTOR_BOUNDS,
-                key=lambda k: (
-                    _FACTOR_BOUNDS[k][1] - rounded[k]
-                    if step > 0
-                    else rounded[k] - _FACTOR_BOUNDS[k][0]
-                ),
-                reverse=True,
-            )
-            for key in candidates:
-                lo, hi = _FACTOR_BOUNDS[key]
-                cand = round(rounded[key] + step, 2)
-                if lo <= cand <= hi:
-                    rounded[key] = cand
+    diff = round(1.0 - sum(target.values()), 2)
+    if diff > 0:
+        steps = int(round(diff / 0.01))
+        eligible = [
+            k
+            for k in _FACTOR_BOUNDS
+            if deltas.get(k, 0.0) >= 0 and target[k] < _FACTOR_BOUNDS[k][1]
+        ]
+        if not eligible:
+            eligible = [k for k in _FACTOR_BOUNDS if target[k] < _FACTOR_BOUNDS[k][1]]
+        eligible.sort(
+            key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), target[k]),
+            reverse=True,
+        )
+        for _ in range(steps):
+            moved = False
+            for key in eligible:
+                hi = _FACTOR_BOUNDS[key][1]
+                if round(target[key] + 0.01, 2) <= hi:
+                    target[key] = round(target[key] + 0.01, 2)
+                    moved = True
                     break
-    return rounded
+            if not moved:
+                for key in _FACTOR_BOUNDS:
+                    hi = _FACTOR_BOUNDS[key][1]
+                    if round(target[key] + 0.01, 2) <= hi:
+                        target[key] = round(target[key] + 0.01, 2)
+                        break
+    elif diff < 0:
+        steps = int(round(abs(diff) / 0.01))
+        eligible = [
+            k
+            for k in _FACTOR_BOUNDS
+            if deltas.get(k, 0.0) <= 0 and target[k] > _FACTOR_BOUNDS[k][0]
+        ]
+        if not eligible:
+            eligible = [k for k in _FACTOR_BOUNDS if target[k] > _FACTOR_BOUNDS[k][0]]
+        eligible.sort(key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]))
+        for _ in range(steps):
+            moved = False
+            for key in eligible:
+                lo = _FACTOR_BOUNDS[key][0]
+                if round(target[key] - 0.01, 2) >= lo:
+                    target[key] = round(target[key] - 0.01, 2)
+                    moved = True
+                    break
+            if not moved:
+                for key in _FACTOR_BOUNDS:
+                    lo = _FACTOR_BOUNDS[key][0]
+                    if round(target[key] - 0.01, 2) >= lo:
+                        target[key] = round(target[key] - 0.01, 2)
+                        break
+    return target
 
 
 def evaluate_daily_post_mortem(
@@ -338,13 +375,22 @@ def evaluate_daily_post_mortem(
             if entry_px is not None and entry_px > 0 and close_px > 0
             else None
         )
+        eval_ret = (
+            trade_ret
+            if (executed_action == "ORDER_BUY" and trade_ret is not None)
+            else intraday_ret
+        )
         verdict, verdict_label = _classify_stock_verdict(
-            planned_cat, executed_action, intraday_ret
+            planned_cat, executed_action, eval_ret
         )
         cause = _diagnose_stock_mismatch(
             planned_category=planned_cat,
+            executed_action=executed_action,
             verdict=verdict,
+            planned_price=planned_px,
+            entry_price=entry_px,
             intraday_return_pct=intraday_ret,
+            trade_return_pct=trade_ret,
             expected_composite=expected_comp,
             buy_threshold=config.news_buy_threshold,
             news_score=news_sc,
@@ -478,8 +524,9 @@ def evaluate_daily_post_mortem(
         and config.strategy == StrategyName.NEWS_CATALYST
         and len(stock_reviews) >= 4
     )
+    alignments_map = {fk: float(factor_stats[fk]["alignment"]) for fk in _FACTOR_CONFIG_KEYS}
     next_weights = (
-        _rebalance_factor_weights(current_weights, raw_deltas)
+        _rebalance_factor_weights(current_weights, raw_deltas, alignments=alignments_map)
         if can_tune
         else dict(current_weights)
     )
@@ -524,7 +571,10 @@ def evaluate_daily_post_mortem(
         )
 
     if can_tune:
-        if miss_losses >= 1 and buy_avg is not None and buy_avg < -0.5:
+        if miss_losses >= 1 and (
+            (buy_avg is not None and buy_avg < -0.5)
+            or (exec_buy_avg is not None and exec_buy_avg < -0.5)
+        ):
             new_thr = min(0.32, round(config.news_buy_threshold + 0.02, 2))
             if abs(new_thr - config.news_buy_threshold) >= 0.005:
                 param_updates["news_buy_threshold"] = {
@@ -532,7 +582,7 @@ def evaluate_daily_post_mortem(
                     "to": new_thr,
                 }
         elif miss_opps >= 2 and miss_losses == 0 and intel_eod.regime != "RISK_OFF":
-            new_thr = max(0.16, round(config.news_buy_threshold - 0.02, 2))
+            new_thr = max(0.12, round(config.news_buy_threshold - 0.02, 2))
             if abs(new_thr - config.news_buy_threshold) >= 0.005:
                 param_updates["news_buy_threshold"] = {
                     "from": config.news_buy_threshold,
@@ -541,8 +591,13 @@ def evaluate_daily_post_mortem(
 
     symbol_penalties: dict[str, float] = {}
     for rev in stock_reviews:
-        if rev.verdict == "MISS_LOSS" and rev.intraday_return_pct <= -1.5:
-            symbol_penalties[rev.symbol] = -0.08 if rev.intraday_return_pct <= -3.0 else -0.06
+        eff_ret = (
+            rev.trade_return_pct
+            if (rev.executed_action == "ORDER_BUY" and rev.trade_return_pct is not None)
+            else rev.intraday_return_pct
+        )
+        if rev.verdict == "MISS_LOSS" and eff_ret <= -1.5:
+            symbol_penalties[rev.symbol] = -0.08 if eff_ret <= -3.0 else -0.06
 
     root_causes: list[str] = []
     for rev in stock_reviews:
@@ -584,10 +639,15 @@ def evaluate_daily_post_mortem(
             f"{name}({sym}) 1일 경계 감점({pen:+.2f}) 부여 — 익일 재진입 기준 강화"
         )
     if not tomorrow_reflections:
-        tomorrow_reflections.append(
-            f"전략 적중(등급 {overall_grade})으로 기존 팩터 가중치 및 "
-            f"매수 문턱(+{config.news_buy_threshold:.2f}) 유지"
-        )
+        if overall_grade in {"A", "B"}:
+            tomorrow_reflections.append(
+                f"전략 적중(등급 {overall_grade})으로 기존 팩터 가중치 및 "
+                f"매수 문턱(+{config.news_buy_threshold:.2f}) 유지"
+            )
+        else:
+            tomorrow_reflections.append(
+                f"평가 부진(등급 {overall_grade}) — 익일 장전 시황·수급 재점검 및 보수적 진입 관찰"
+            )
 
     spread_txt = f" · 선별 스프레드 {spread:+.2f}%p" if spread is not None else ""
     exec_txt = f" · 실체결 평균 {exec_buy_avg:+.2f}%" if exec_buy_avg is not None else ""

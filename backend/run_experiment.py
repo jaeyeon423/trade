@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.config import Settings  # noqa: E402
+from app.experiment.cli_summary import build_terminal_summary  # noqa: E402
 from app.experiment.manager import MockExperimentManager  # noqa: E402
 
 
@@ -34,6 +36,44 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "intel":
         return await manager.get_market_intel_snapshot()
     return manager.get_status()
+
+
+async def _run_summary(args: argparse.Namespace) -> int:
+    settings = Settings()
+    manager = MockExperimentManager(settings=settings)
+    use_color = (not args.no_color) and (not os.environ.get("NO_COLOR")) and sys.stdout.isatty()
+    watch_sec = max(5, args.watch) if args.watch is not None else None
+
+    if watch_sec is None:
+        output = await build_terminal_summary(
+            manager,
+            live=args.live,
+            show_all_logs=args.all,
+            limit=max(1, args.limit),
+            color=use_color,
+        )
+        print(output)
+        return 0
+
+    try:
+        while True:
+            output = await build_terminal_summary(
+                manager,
+                live=args.live,
+                show_all_logs=args.all,
+                limit=max(1, args.limit),
+                color=use_color,
+            )
+            if use_color:
+                sys.stdout.write("\x1b[2J\x1b[H")
+            else:
+                sys.stdout.write("\n")
+            print(output)
+            print(f"다음 갱신: {watch_sec}초 후 (종료: Ctrl+C)")
+            sys.stdout.flush()
+            await asyncio.sleep(watch_sec)
+    except KeyboardInterrupt:
+        return 0
 
 
 def main() -> int:
@@ -59,7 +99,47 @@ def main() -> int:
     sub.add_parser("intel", help="Inspect live global macro, foreign news, and Kiwoom flows")
     sub.add_parser("status", help="Inspect current 30-day experiment status")
 
+    sum_p = sub.add_parser(
+        "summary",
+        help="Show clean terminal summary of holdings, PnL, and buy/sell orders",
+    )
+    sum_p.add_argument(
+        "-l",
+        "--live",
+        action="store_true",
+        help="Fetch live market quotes via broker for real-time PnL",
+    )
+    sum_p.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Include HOLD and SKIP logs in recent history",
+    )
+    sum_p.add_argument(
+        "-n",
+        "--limit",
+        type=int,
+        default=10,
+        help="Maximum recent log entries to show (default: 10)",
+    )
+    sum_p.add_argument(
+        "-w",
+        "--watch",
+        nargs="?",
+        const=30,
+        type=int,
+        default=None,
+        help="Auto-refresh every N seconds (default 30 when flag passed)",
+    )
+    sum_p.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI terminal colors",
+    )
+
     args = parser.parse_args()
+    if args.command == "summary":
+        return asyncio.run(_run_summary(args))
     result = asyncio.run(_dispatch(args))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

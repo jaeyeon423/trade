@@ -446,3 +446,119 @@ async def test_two_day_self_learning_loop_end_to_end(tmp_path: Path) -> None:
     assert snap2.latest_post_mortem.date == "2026-12-10"
     hyundai_eval = next(e for e in snap2.symbol_evaluations if e.symbol == "005380")
     assert "전일 오판 교정" in hyundai_eval.detail
+
+
+def test_post_mortem_chase_trade_return_and_weight_shift() -> None:
+    cfg = ExperimentConfig(
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        symbols=["035420", "005380", "000660", "005930"],
+        news_weight=0.40,
+        flow_weight=0.25,
+        global_weight=0.20,
+        price_weight=0.15,
+        news_buy_threshold=0.15,
+    )
+    plan = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        watch_list=[
+            # Morning price 163,700, chased at 167,600 (+2.38%), closed at 164,500 (-1.85% on entry)
+            PreMarketStockPlan(
+                symbol="035420",
+                name="NAVER",
+                current_price=163_700.0,
+                category="WATCH",
+                composite_score=0.10,
+                news_score=0.17,
+                flow_score=0.35,
+                global_score=-0.12,
+                price_score=-0.21,
+                atr_stop_price=152_000.0,
+                rationale="테스트",
+            ),
+            PreMarketStockPlan(
+                symbol="005380",
+                name="현대차",
+                current_price=274_500.0,
+                category="WATCH",
+                composite_score=0.17,
+                news_score=0.20,
+                flow_score=0.35,
+                global_score=-0.04,
+                price_score=0.04,
+                atr_stop_price=250_000.0,
+                rationale="테스트",
+            ),
+        ],
+        avoid_or_sell_list=[
+            PreMarketStockPlan(
+                symbol="000660",
+                name="SK하이닉스",
+                current_price=1_229_000.0,
+                category="AVOID_OR_SELL",
+                composite_score=-0.27,
+                news_score=0.03,
+                flow_score=-0.80,
+                global_score=-0.20,
+                price_score=0.28,
+                atr_stop_price=1_073_000.0,
+                rationale="테스트",
+            ),
+            PreMarketStockPlan(
+                symbol="005930",
+                name="삼성전자",
+                current_price=182_400.0,
+                category="AVOID_OR_SELL",
+                composite_score=-0.26,
+                news_score=0.23,
+                flow_score=-0.80,
+                global_score=-0.20,
+                price_score=0.28,
+                atr_stop_price=163_400.0,
+                rationale="테스트",
+            ),
+        ],
+    )
+    logs = [
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="035420",
+            symbol_name="NAVER",
+            action="ORDER_BUY",
+            quantity=134,
+            price=167_600.0,
+        )
+    ]
+    ref_prices = {
+        "035420": 164_500.0,  # -1.85% from entry 167,600 (even though +0.49% from morning 163,700)
+        "005380": 278_000.0,
+        "000660": 1_268_000.0,  # +3.17% against flow -0.80
+        "005930": 186_900.0,  # +2.47% against flow -0.80
+    }
+    pm, updates, penalties = evaluate_daily_post_mortem(
+        today="2026-12-10",
+        day_number=1,
+        config=cfg,
+        premarket_plan=plan,
+        today_logs=logs,
+        ref_prices=ref_prices,
+        frames={s: pd.DataFrame() for s in cfg.symbols},
+        intel_eod=GlobalIntelSnapshot(fetched_at="2026-12-10T06:45:00Z", regime="CAUTION"),
+        flows_eod={},
+        evaluations_eod=[],
+    )
+    naver_rev = next(r for r in pm.stock_reviews if r.symbol == "035420")
+    assert naver_rev.verdict == "MISS_LOSS"
+    assert "장중 추격 매수 손실" in naver_rev.mismatch_cause
+    assert penalties == {"035420": pytest.approx(-0.06)}
+
+    # Flow penalized (-0.80 against +2.47%/+3.17% rally) must decrease and NOT snap back
+    diag_map = {fd.factor: fd for fd in pm.factor_diagnostics}
+    assert diag_map["flow"].next_weight < diag_map["flow"].current_weight
+    assert updates["flow_weight"]["to"] < 0.25
+    assert updates["news_buy_threshold"] == {"from": 0.15, "to": 0.17}
+    assert pm.overall_grade == "D"
+    assert not any("전략 적중" in r for r in pm.tomorrow_reflections)

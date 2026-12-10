@@ -415,3 +415,93 @@ async def test_premarket_briefing_and_postmarket_two_part_markdown(tmp_path: Pat
     assert snap_evening is not None
     assert snap_evening.report_phase == "postmarket_review"
     assert snap_evening.premarket_plan is not None
+
+
+async def test_intraday_chase_guard_blocks_marginal_spike(tmp_path: Path) -> None:
+    from app.experiment.models import (
+        ExperimentConfig,
+        PreMarketStockPlan,
+        PreMarketStrategyPlan,
+    )
+    from app.market_intel.models import MacroIndicator, SymbolNewsSummary
+
+    class _SpikeIntel(GlobalMarketIntelService):
+        def __init__(self) -> None:
+            super().__init__(enabled=False)
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-10T00:00:00Z",
+                regime="NEUTRAL",
+                combined_score=0.10,
+                buy_size_multiplier=1.0,
+                macro_indicators=[
+                    MacroIndicator(
+                        symbol="^GSPC",
+                        name="S&P 500",
+                        price=7000.0,
+                        change_1d_pct=0.1,
+                        change_5d_pct=0.2,
+                    )
+                ],
+                symbol_news={
+                    "035420": SymbolNewsSummary(
+                        symbol="035420",
+                        name="NAVER",
+                        sentiment_score=0.35,
+                        headline_count=3,
+                        bias="BULLISH",
+                    )
+                },
+            )
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Spike NAVER current price +3% above premarket baseline while keeping marginal composite
+    morning_px = broker._quotes["035420"].price
+    spike_px = round(morning_px * 1.03, 0)
+    broker._quotes["035420"] = broker._quotes["035420"].model_copy(update={"price": spike_px})
+
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=_SpikeIntel(),
+        report_store=store,
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-10",
+            end_date="2027-01-09",
+            symbols=["035420"],
+            news_buy_threshold=0.15,
+            max_intraday_chase_pct=2.0,
+        )
+    )
+    state = mgr.load_state()
+    state.latest_premarket_plan = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        watch_list=[
+            PreMarketStockPlan(
+                symbol="035420",
+                name="NAVER",
+                current_price=morning_px,
+                category="WATCH",
+                composite_score=0.10,
+                news_score=0.17,
+                flow_score=0.0,
+                atr_stop_price=morning_px * 0.9,
+                rationale="테스트",
+            )
+        ],
+    )
+    mgr.save_state(state)
+
+    res = await mgr.run_trade_session(now_kst=datetime(2026, 12, 10, 9, 55, tzinfo=KST))
+    assert res["status"] == "EXECUTED"
+    assert res["actions"][0]["action"] == "CHASE_BLOCKED"
+    assert "장중 급등 추격 방지" in res["actions"][0]["detail"]

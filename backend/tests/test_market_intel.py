@@ -435,3 +435,35 @@ def test_news_catalyst_strategy_and_symbol_news_defensive_exit() -> None:
     assert dec.allow_buy is False
     assert dec.force_defensive_exit is True
     assert dec.symbol_news_score == -0.75
+
+    # Strong semiconductor rebound (SOX +3.29% + non-negative news) or strong bullish symbol news
+    # should allow reduced 0.5x entry instead of hard-blocking on 3d lagged dual net selling
+    rebound_intel = bear_intel.model_copy(
+        update={
+            "regime": "CAUTION",
+            "buy_size_multiplier": 0.5,
+            "sector_scores": {"semiconductor": 0.15, "general": 0.05},
+            "macro_indicators": [
+                MacroIndicator(
+                    symbol="^SOX",
+                    name="SOX 반도체",
+                    price=9228.0,
+                    change_1d_pct=3.29,
+                    change_5d_pct=-4.0,
+                )
+            ],
+            "symbol_news": {
+                "000660": SymbolNewsSummary(
+                    symbol="000660",
+                    name="SK하이닉스",
+                    sentiment_score=0.05,
+                    headline_count=2,
+                    bias="NEUTRAL",
+                )
+            },
+        }
+    )
+    rebound_dec = evaluate_symbol_intel(rebound_intel, "000660", flow=outflow)
+    assert rebound_dec.allow_buy is True
+    assert rebound_dec.size_multiplier == 0.25
+    assert "후행 수급 매도·반등 촉매 비중 0.5x" in rebound_dec.reason

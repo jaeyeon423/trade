@@ -205,11 +205,21 @@ class MockExperimentManager:
     def save_state(self, state: ExperimentState) -> None:
         _atomic_write_text(self.state_path, state.model_dump_json(indent=2))
 
-    def _build_risk_manager(self) -> RiskManager:
+    def _build_risk_manager(self, config: ExperimentConfig | None = None) -> RiskManager:
+        effective_max_order = (
+            config.max_single_order_krw
+            if (config is not None and config.max_single_order_krw is not None)
+            else self.settings.max_single_order_krw
+        )
+        effective_max_pos_weight = (
+            max(self.settings.max_position_weight_pct, config.per_symbol_max_weight_pct)
+            if config is not None
+            else self.settings.max_position_weight_pct
+        )
         return RiskManager(
-            max_single_order_krw=self.settings.max_single_order_krw,
+            max_single_order_krw=effective_max_order,
             max_daily_loss_pct=self.settings.max_daily_loss_pct,
-            max_position_weight_pct=self.settings.max_position_weight_pct,
+            max_position_weight_pct=effective_max_pos_weight,
         )
 
     @staticmethod
@@ -286,7 +296,7 @@ class MockExperimentManager:
             }
 
         broker, should_close = self._create_broker(config)
-        risk = self._build_risk_manager()
+        risk = self._build_risk_manager(config)
         session_logs: list[TradeActionLog] = []
 
         try:
@@ -445,6 +455,7 @@ class MockExperimentManager:
 
                 # 2) Evaluate strategy signal
                 live_detail: str | None = None
+                live_score = 0.0
                 if config.strategy == StrategyName.NEWS_CATALYST:
                     news_strat = NewsCatalystStrategy(
                         short_window=config.short_window,
@@ -458,7 +469,7 @@ class MockExperimentManager:
                     )
                     if config.use_global_intel:
                         penalty = state.symbol_cooldown_penalties.get(symbol, 0.0)
-                        latest_signal, _score, live_detail = news_strat.evaluate_live_signal(
+                        latest_signal, live_score, live_detail = news_strat.evaluate_live_signal(
                             df, intel, symbol, flow=flow, score_penalty=penalty
                         )
                     else:
@@ -483,7 +494,8 @@ class MockExperimentManager:
                     continue
 
                 if latest_signal == 1:
-                    if held is not None and held.quantity > 0:
+                    is_scale_in = held is not None and held.quantity > 0
+                    if is_scale_in and not config.allow_scale_in:
                         session_logs.append(
                             self._log_action(
                                 today,
@@ -494,7 +506,7 @@ class MockExperimentManager:
                             )
                         )
                         continue
-                    buy_key = f"{today}:{symbol}:BUY"
+                    buy_key = f"{today}:{symbol}:TOPUP" if is_scale_in else f"{today}:{symbol}:BUY"
                     if buy_key in state.executed_order_keys:
                         session_logs.append(
                             self._log_action(
@@ -540,6 +552,53 @@ class MockExperimentManager:
                         )
                         continue
 
+                    has_live_news_intel = (
+                        config.use_global_intel
+                        and not intel.degraded
+                        and (
+                            bool(intel.macro_indicators)
+                            or bool(intel.headlines)
+                            or bool(intel.symbol_news)
+                        )
+                    )
+                    if config.strategy == StrategyName.NEWS_CATALYST and has_live_news_intel:
+                        base_px = 0.0
+                        if (
+                            state.latest_premarket_plan is not None
+                            and state.latest_premarket_plan.date == today
+                        ):
+                            for item in (
+                                state.latest_premarket_plan.buy_candidates
+                                + state.latest_premarket_plan.watch_list
+                                + state.latest_premarket_plan.avoid_or_sell_list
+                            ):
+                                if item.symbol == symbol and item.current_price > 0:
+                                    base_px = item.current_price
+                                    break
+                        if base_px <= 0 and len(df) >= 2:
+                            base_px = float(df["close"].iloc[-2])
+                        if base_px > 0:
+                            chase_pct = (ref_price / base_px - 1.0) * 100.0
+                            conviction_thr = config.news_buy_threshold + 0.08
+                            if (
+                                chase_pct >= config.max_intraday_chase_pct
+                                and live_score < conviction_thr
+                            ):
+                                session_logs.append(
+                                    self._log_action(
+                                        today,
+                                        symbol,
+                                        "CHASE_BLOCKED",
+                                        price=ref_price,
+                                        detail=(
+                                            f"장중 급등 추격 방지: 기준가 대비 "
+                                            f"+{chase_pct:.2f}% · 종합 {live_score:+.2f} "
+                                            f"< 확신기준 {conviction_thr:+.2f}"
+                                        ),
+                                    )
+                                )
+                                continue
+
                     vol_s = df["close"].astype(float).pct_change().rolling(
                         20, min_periods=10
                     ).std(ddof=1) * math.sqrt(252.0)
@@ -560,15 +619,42 @@ class MockExperimentManager:
                     else:
                         alloc = 1.0
                     intel_mult = decision.size_multiplier if decision else 1.0
+                    if decision is not None and decision.allow_buy and intel.regime == "CAUTION":
+                        intel_mult = max(intel_mult, config.caution_size_multiplier)
+                    effective_max_order = (
+                        config.max_single_order_krw
+                        if config.max_single_order_krw is not None
+                        else self.settings.max_single_order_krw
+                    )
                     target_notional = min(
-                        self.settings.max_single_order_krw,
+                        effective_max_order,
                         account.total_equity
                         * (config.per_symbol_max_weight_pct / 100.0)
                         * alloc
                         * intel_mult,
-                        account.cash * 0.95,
                     )
-                    qty = int(target_notional // ref_price) if ref_price > 0 else 0
+                    if is_scale_in and held is not None:
+                        gap = target_notional - held.market_value
+                        if (
+                            held.market_value >= target_notional * 0.65
+                            or gap < target_notional * 0.35
+                            or gap < ref_price
+                        ):
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    "SKIP_ALREADY_HELD",
+                                    price=ref_price,
+                                    detail=f"Holding {held.quantity} shares (near target)",
+                                )
+                            )
+                            continue
+                        order_notional = min(gap, effective_max_order, account.cash * 0.95)
+                    else:
+                        order_notional = min(target_notional, account.cash * 0.95)
+
+                    qty = int(order_notional // ref_price) if ref_price > 0 else 0
                     if qty <= 0:
                         session_logs.append(
                             self._log_action(
@@ -576,7 +662,7 @@ class MockExperimentManager:
                                 symbol,
                                 "SKIP_ZERO_QTY",
                                 price=ref_price,
-                                detail=f"Target notional {target_notional:,.0f} < share price",
+                                detail=f"Target notional {order_notional:,.0f} < share price",
                             )
                         )
                         continue
@@ -611,7 +697,9 @@ class MockExperimentManager:
                         state=state,
                     )
                     if log_entry.action == "ORDER_BUY":
-                        state.position_peaks[symbol] = max(ref_price, log_entry.price)
+                        state.position_peaks[symbol] = max(
+                            state.position_peaks.get(symbol, 0.0), ref_price, log_entry.price
+                        )
                         if live_detail:
                             log_entry.detail = f"{log_entry.detail} · {live_detail}"
                     session_logs.append(log_entry)
@@ -1897,6 +1985,7 @@ class MockExperimentManager:
             "INTEL_RISK_EXIT",
             "INTEL_BLOCKED",
             "REGIME_BLOCKED",
+            "CHASE_BLOCKED",
             "BLOCKED",
         }
         recent_orders = [
@@ -2141,6 +2230,11 @@ class MockExperimentManager:
             key_drivers.append(f"[{h.sentiment_score:+.2f}] {h.title} ({h.source})")
 
         eff_ts = round(config.trailing_stop_atr_mult * stop_mult, 2)
+        eff_macro_mult = (
+            max(intel.buy_size_multiplier, config.caution_size_multiplier)
+            if intel.regime == "CAUTION"
+            else intel.buy_size_multiplier
+        )
         execution_rules = [
             (
                 f"전략 가중치: 종목뉴스 {int(config.news_weight * 100)}% + "
@@ -2150,7 +2244,7 @@ class MockExperimentManager:
             ),
             (
                 f"매수 기준: 종합점수 >= {config.news_buy_threshold:+.2f} "
-                f"(매크로 비중 배수 {intel.buy_size_multiplier:.2f}x, "
+                f"(매크로 비중 배수 {eff_macro_mult:.2f}x, "
                 f"종목당 최대 {config.per_symbol_max_weight_pct:.0f}%)"
             ),
             (

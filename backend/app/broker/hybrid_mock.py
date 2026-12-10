@@ -141,8 +141,6 @@ class HybridMockBroker(BrokerClient):
 
         self._price_cache[symbol] = (price, now_mono)
         self._fallback_prices[symbol] = price
-        if symbol in self._ledger.positions:
-            self._ledger.positions[symbol].last_price = price
         return price
 
     async def get_investor_flow(self, symbol: str) -> InvestorFlow | None:

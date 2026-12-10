@@ -56,6 +56,10 @@ class ExperimentConfig(BaseModel):
     min_days_between_strategy_switch: int = Field(default=3, ge=1, le=30)
     execution_mode: Literal["kiwoom_mock", "hybrid_local"] = "kiwoom_mock"
     local_initial_cash: float = Field(default=100_000_000.0, gt=0.0)
+    max_single_order_krw: float | None = Field(default=None, gt=0.0)
+    caution_size_multiplier: float = Field(default=0.5, ge=0.25, le=1.0)
+    allow_scale_in: bool = False
+    max_intraday_chase_pct: float = Field(default=2.0, ge=0.5, le=10.0)
 
 
 class DailySnapshot(BaseModel):

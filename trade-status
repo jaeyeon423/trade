@@ -1,0 +1,3 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+exec /Users/jaeyeon423/wc/trade/backend/.venv/bin/python /Users/jaeyeon423/wc/trade/backend/run_experiment.py summary "$@"

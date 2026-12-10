@@ -276,3 +276,119 @@ async def test_experiment_manager_hybrid_local_end_to_end(tmp_path: Path) -> Non
     trade_dt = datetime(2026, 12, 10, 9, 25, tzinfo=KST)
     trade_res = await mgr.run_trade_session(now_kst=trade_dt)
     assert trade_res["status"] == "EXECUTED"
+
+
+async def test_aggressive_sizing_caution_override_and_scale_in_idempotency(
+    tmp_path: Path,
+) -> None:
+    from app.broker.paper_broker import PaperBroker
+    from app.market_intel.models import (
+        GlobalIntelSnapshot,
+        MacroIndicator,
+        SymbolNewsSummary,
+    )
+
+    class _CautionIntel(GlobalMarketIntelService):
+        def __init__(self) -> None:
+            super().__init__(enabled=False)
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-10T00:00:00Z",
+                regime="CAUTION",
+                buy_size_multiplier=0.5,
+                tighten_stops=True,
+                macro_indicators=[
+                    MacroIndicator(
+                        symbol="^GSPC",
+                        name="S&P 500",
+                        price=7000.0,
+                        change_1d_pct=0.1,
+                        change_5d_pct=0.2,
+                    )
+                ],
+                symbol_news={
+                    "005380": SymbolNewsSummary(
+                        symbol="005380",
+                        name="현대차",
+                        sentiment_score=0.70,
+                        headline_count=3,
+                        bias="BULLISH",
+                        top_headline="현대차 실적 호조",
+                        top_source="매일경제",
+                        catalysts=["호조"],
+                    )
+                },
+            )
+
+    paper = PaperBroker(initial_cash=100_000_000.0)
+    settings = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        blob_read_write_token="",
+        blob_store_id="",
+        initial_paper_cash=100_000_000.0,
+        max_single_order_krw=10_000_000.0,
+        max_daily_loss_pct=3.0,
+        max_position_weight_pct=40.0,
+    )
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=paper,
+        intel_service=_CautionIntel(),
+        report_store=store,
+    )
+
+    # First hold a small under-allocated position in 005380 (~2.4M KRW)
+    await paper.place_order(
+        OrderRequest(symbol="005380", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=10)
+    )
+    # Aggressive config overrides settings.max_single_order_krw (10M -> 25M) and scales in!
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-10",
+            end_date="2027-01-09",
+            symbols=["005380"],
+            per_symbol_max_weight_pct=30.0,
+            target_volatility_pct=60.0,
+            max_single_order_krw=25_000_000.0,
+            caution_size_multiplier=0.75,
+            news_buy_threshold=0.15,
+            allow_scale_in=True,
+        )
+    )
+
+    trade_dt = datetime(2026, 12, 10, 9, 55, tzinfo=KST)
+    res1 = await mgr.run_trade_session(now_kst=trade_dt)
+    assert res1["status"] == "EXECUTED"
+    act1 = res1["actions"][0]
+    assert act1["action"] == "ORDER_BUY"
+    assert act1["quantity"] > 10
+    # Scaled-in notional exceeded the 10M settings cap thanks to config override 25M
+    assert act1["quantity"] * act1["price"] > 10_000_000.0
+
+    state_after = mgr.load_state()
+    assert "2026-12-10:005380:TOPUP" in state_after.executed_order_keys
+
+    # Running a second time same day does NOT double top-up
+    res2 = await mgr.run_trade_session(now_kst=trade_dt)
+    assert res2["actions"][0]["action"] in {"SKIP_IDEMPOTENT", "SKIP_ALREADY_HELD"}
+
+
+async def test_hybrid_persists_updated_last_price_to_ledger_disk(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "paper_ledger.json"
+    stub = _StubMarketDataBroker({"005930": 100_000.0})
+    broker = HybridMockBroker(stub, ledger_path, initial_cash=10_000_000.0, price_cache_ttl_sec=0.0)
+    await broker.place_order(
+        OrderRequest(symbol="005930", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=5)
+    )
+    stub.prices["005930"] = 104_500.0
+    # Calling get_reference_price before get_account_summary must NOT suppress disk persistence
+    assert await broker.get_reference_price("005930") == 104_500.0
+    await broker.get_account_summary()
+
+    reloaded = HybridMockBroker(stub, ledger_path, price_cache_ttl_sec=0.0)
+    assert reloaded._ledger.positions["005930"].last_price == pytest.approx(104_500.0)
