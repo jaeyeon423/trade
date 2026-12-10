@@ -380,7 +380,9 @@ export interface SymbolEvaluationSummary {
   symbol_news_score: number;
   symbol_news_bias: string;
   top_headline: string;
-  flow_score: number | null;
+  flow_score?: number | null;
+  global_score?: number;
+  price_score?: number;
   flow_summary: string;
   detail: string;
 }
@@ -432,6 +434,8 @@ export interface PreMarketStockPlan {
   composite_score: number;
   news_score: number;
   flow_score: number | null;
+  global_score?: number;
+  price_score?: number;
   atr_stop_price: number;
   rationale: string;
   top_headline: string;
@@ -448,6 +452,57 @@ export interface PreMarketStrategyPlan {
   watch_list: PreMarketStockPlan[];
   avoid_or_sell_list: PreMarketStockPlan[];
   execution_rules: string[];
+  carried_over_lessons?: string[];
+  previous_review_grade?: string;
+}
+
+export interface StockPostMortem {
+  symbol: string;
+  name: string;
+  planned_category: "BUY_CANDIDATE" | "WATCH" | "AVOID_OR_SELL";
+  executed_action: string;
+  planned_price: number;
+  entry_price?: number | null;
+  close_price: number;
+  intraday_return_pct: number;
+  trade_return_pct?: number | null;
+  verdict: "HIT" | "PARTIAL" | "MISS_LOSS" | "MISS_OPPORTUNITY" | "NEUTRAL";
+  verdict_label: string;
+  expected_composite: number;
+  news_score: number;
+  flow_score?: number | null;
+  global_score: number;
+  price_score: number;
+  mismatch_cause: string;
+}
+
+export interface FactorDiagnostic {
+  factor: "news" | "flow" | "global" | "price";
+  label: string;
+  current_weight: number;
+  next_weight: number;
+  directional_hit_rate_pct: number;
+  alignment_score: number;
+  sample_count: number;
+  diagnosis: string;
+}
+
+export interface DailyPostMortem {
+  date: string;
+  day_number: number;
+  overall_grade: "A" | "B" | "C" | "D";
+  verdict_summary: string;
+  hit_rate_pct: number;
+  buy_candidates_avg_return_pct?: number | null;
+  avoid_list_avg_return_pct?: number | null;
+  universe_avg_return_pct: number;
+  selection_spread_pct?: number | null;
+  executed_buys_avg_return_pct?: number | null;
+  stock_reviews: StockPostMortem[];
+  factor_diagnostics: FactorDiagnostic[];
+  root_causes: string[];
+  tomorrow_reflections: string[];
+  parameter_updates: Record<string, { from: unknown; to: unknown }>;
 }
 
 export interface PublishedReportSnapshot {
@@ -463,6 +518,8 @@ export interface PublishedReportSnapshot {
   last_session_type: "premarket" | "trade" | "review" | "publish";
   report_phase?: "premarket" | "intraday_trade" | "postmarket_review";
   premarket_plan?: PreMarketStrategyPlan | null;
+  latest_post_mortem?: DailyPostMortem | null;
+  post_mortem_history?: DailyPostMortem[];
   account: ReportAccountOverview;
   strategy: ReportStrategySummary;
   global_intel: GlobalIntelSnapshot;

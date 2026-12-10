@@ -54,6 +54,8 @@ class ExperimentConfig(BaseModel):
     per_symbol_max_weight_pct: float = Field(default=15.0, gt=0.0, le=40.0)
     auto_tune: bool = True
     min_days_between_strategy_switch: int = Field(default=3, ge=1, le=30)
+    execution_mode: Literal["kiwoom_mock", "hybrid_local"] = "kiwoom_mock"
+    local_initial_cash: float = Field(default=100_000_000.0, gt=0.0)
 
 
 class DailySnapshot(BaseModel):
@@ -103,6 +105,8 @@ class PreMarketStockPlan(BaseModel):
     composite_score: float
     news_score: float
     flow_score: float | None = None
+    global_score: float = 0.0
+    price_score: float = 0.0
     atr_stop_price: float = 0.0
     rationale: str
     top_headline: str = ""
@@ -124,6 +128,57 @@ class PreMarketStrategyPlan(BaseModel):
     watch_list: list[PreMarketStockPlan] = Field(default_factory=list)
     avoid_or_sell_list: list[PreMarketStockPlan] = Field(default_factory=list)
     execution_rules: list[str] = Field(default_factory=list)
+    carried_over_lessons: list[str] = Field(default_factory=list)
+    previous_review_grade: str = ""
+
+
+class StockPostMortem(BaseModel):
+    symbol: str
+    name: str
+    planned_category: Literal["BUY_CANDIDATE", "WATCH", "AVOID_OR_SELL"]
+    executed_action: str
+    planned_price: float
+    entry_price: float | None = None
+    close_price: float
+    intraday_return_pct: float
+    trade_return_pct: float | None = None
+    verdict: Literal["HIT", "PARTIAL", "MISS_LOSS", "MISS_OPPORTUNITY", "NEUTRAL"]
+    verdict_label: str
+    expected_composite: float
+    news_score: float = 0.0
+    flow_score: float | None = None
+    global_score: float = 0.0
+    price_score: float = 0.0
+    mismatch_cause: str
+
+
+class FactorDiagnostic(BaseModel):
+    factor: Literal["news", "flow", "global", "price"]
+    label: str
+    current_weight: float
+    next_weight: float
+    directional_hit_rate_pct: float
+    alignment_score: float
+    sample_count: int
+    diagnosis: str
+
+
+class DailyPostMortem(BaseModel):
+    date: str
+    day_number: int
+    overall_grade: Literal["A", "B", "C", "D"]
+    verdict_summary: str
+    hit_rate_pct: float
+    buy_candidates_avg_return_pct: float | None = None
+    avoid_list_avg_return_pct: float | None = None
+    universe_avg_return_pct: float = 0.0
+    selection_spread_pct: float | None = None
+    executed_buys_avg_return_pct: float | None = None
+    stock_reviews: list[StockPostMortem] = Field(default_factory=list)
+    factor_diagnostics: list[FactorDiagnostic] = Field(default_factory=list)
+    root_causes: list[str] = Field(default_factory=list)
+    tomorrow_reflections: list[str] = Field(default_factory=list)
+    parameter_updates: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class ExperimentState(BaseModel):
@@ -137,6 +192,9 @@ class ExperimentState(BaseModel):
     daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
     trade_logs: list[TradeActionLog] = Field(default_factory=list)
     tuning_history: list[TuningRecord] = Field(default_factory=list)
+    post_mortems: list[DailyPostMortem] = Field(default_factory=list)
+    next_day_lessons: list[str] = Field(default_factory=list)
+    symbol_cooldown_penalties: dict[str, float] = Field(default_factory=dict)
 
 
 class ReportAccountOverview(BaseModel):
@@ -182,6 +240,8 @@ class SymbolEvaluationSummary(BaseModel):
     symbol_news_bias: str = "NEUTRAL"
     top_headline: str = ""
     flow_score: float | None = None
+    global_score: float = 0.0
+    price_score: float = 0.0
     flow_summary: str = ""
     detail: str = ""
 
@@ -201,6 +261,8 @@ class PublishedReportSnapshot(BaseModel):
         "postmarket_review"
     )
     premarket_plan: PreMarketStrategyPlan | None = None
+    latest_post_mortem: DailyPostMortem | None = None
+    post_mortem_history: list[DailyPostMortem] = Field(default_factory=list)
     account: ReportAccountOverview
     strategy: ReportStrategySummary
     global_intel: GlobalIntelSnapshot

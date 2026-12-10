@@ -117,15 +117,16 @@ class NewsCatalystStrategy(BaseStrategy):
         raw = 0.50 * ret_5d_score + 0.35 * sma_score + 0.15 * vol_score
         return round(_clamp(raw, -1.0, 1.0), 2)
 
-    def evaluate_live_signal(
+    def compute_live_components(
         self,
         df: pd.DataFrame,
         intel: GlobalIntelSnapshot,
         symbol: str,
         *,
         flow: InvestorFlow | None = None,
-    ) -> tuple[int, float, str]:
-        """Compute live signal driven primarily by latest news, global macro, and flows."""
+        score_penalty: float = 0.0,
+    ) -> tuple[int, float, str, dict[str, float | None]]:
+        """Compute live signal, composite score, summary, and 4-factor component breakdown."""
         sym_news = intel.symbol_news.get(symbol)
         has_live_intel = (
             not intel.degraded
@@ -137,7 +138,12 @@ class NewsCatalystStrategy(BaseStrategy):
         )
         if not has_live_intel:
             baseline = int(self.generate_signals(df).iloc[-1]) if not df.empty else 0
-            return baseline, 0.0, "외부 뉴스 미연결 — 최근 20일 기본 추세 학습 신호"
+            return (
+                baseline,
+                0.0,
+                "외부 뉴스 미연결 — 최근 20일 기본 추세 학습 신호",
+                {"news": 0.0, "flow": None, "global": 0.0, "price": 0.0},
+            )
 
         sector = SYMBOL_SECTOR_MAP.get(symbol, "general")
         sector_score = intel.sector_scores.get(sector, intel.news_score)
@@ -146,17 +152,18 @@ class NewsCatalystStrategy(BaseStrategy):
             if (sym_news is not None and sym_news.headline_count > 0)
             else sector_score
         )
+        flow_score = flow.flow_score if flow is not None else None
         global_score = _clamp(0.5 * intel.combined_score + 0.5 * sector_score, -1.0, 1.0)
         price_score = self.compute_short_price_score(df)
 
-        if flow is not None:
+        if flow_score is not None:
             w_sum = max(
                 self.news_weight + self.flow_weight + self.global_weight + self.price_weight,
                 1e-6,
             )
             composite = (
                 self.news_weight * sym_news_score
-                + self.flow_weight * flow.flow_score
+                + self.flow_weight * flow_score
                 + self.global_weight * global_score
                 + self.price_weight * price_score
             ) / w_sum
@@ -168,7 +175,7 @@ class NewsCatalystStrategy(BaseStrategy):
                 + self.price_weight * price_score
             ) / w_no_flow
 
-        composite = round(_clamp(composite, -1.0, 1.0), 2)
+        composite = round(_clamp(composite + score_penalty, -1.0, 1.0), 2)
 
         baseline_sig = int(self.generate_signals(df).iloc[-1]) if not df.empty else 0
         if intel.regime == "RISK_OFF" and (price_score >= 0.45 or baseline_sig == 1):
@@ -183,16 +190,38 @@ class NewsCatalystStrategy(BaseStrategy):
         elif (
             composite <= self.sell_threshold
             or sym_news_score <= -0.40
-            or (flow is not None and flow.flow_score <= -0.60 and price_score < 0.0)
+            or (flow_score is not None and flow_score <= -0.60 and price_score < 0.0)
         ):
             signal = -1
         else:
             signal = 0
 
-        flow_txt = f"{flow.flow_score:+.2f}" if flow is not None else "N/A"
+        flow_txt = f"{flow_score:+.2f}" if flow_score is not None else "N/A"
+        penalty_txt = f" · 전일 오판 교정 {score_penalty:+.2f}" if score_penalty != 0.0 else ""
         detail = (
             f"종합 {composite:+.2f} "
             f"[종목뉴스 {sym_news_score:+.2f} · 수급 {flow_txt} · "
-            f"매크로 {global_score:+.2f} · 단기20일 {price_score:+.2f}]"
+            f"매크로 {global_score:+.2f} · 단기20일 {price_score:+.2f}]{penalty_txt}"
+        )
+        components: dict[str, float | None] = {
+            "news": round(sym_news_score, 2),
+            "flow": round(flow_score, 2) if flow_score is not None else None,
+            "global": round(global_score, 2),
+            "price": round(price_score, 2),
+        }
+        return signal, composite, detail, components
+
+    def evaluate_live_signal(
+        self,
+        df: pd.DataFrame,
+        intel: GlobalIntelSnapshot,
+        symbol: str,
+        *,
+        flow: InvestorFlow | None = None,
+        score_penalty: float = 0.0,
+    ) -> tuple[int, float, str]:
+        """Compute live signal driven primarily by latest news, global macro, and flows."""
+        signal, composite, detail, _ = self.compute_live_components(
+            df, intel, symbol, flow=flow, score_penalty=score_penalty
         )
         return signal, composite, detail

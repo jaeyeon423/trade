@@ -17,11 +17,13 @@ import pandas as pd
 
 from app.backtest.engine import STRATEGY_LABELS, BacktestEngine, create_strategy
 from app.broker.base import BrokerClient, BrokerError
+from app.broker.hybrid_mock import HybridMockBroker
 from app.broker.kiwoom_rest import KiwoomRestClient
 from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError, Settings
 from app.experiment.models import (
     KOSPI8_NAME_MAP,
+    DailyPostMortem,
     DailySnapshot,
     ExperimentConfig,
     ExperimentState,
@@ -34,6 +36,7 @@ from app.experiment.models import (
     TradeActionLog,
     TuningRecord,
 )
+from app.experiment.post_mortem import evaluate_daily_post_mortem
 from app.experiment.report_store import ReportBlobStore
 from app.market_intel.models import GlobalIntelSnapshot, InvestorFlow
 from app.market_intel.service import GlobalMarketIntelService, evaluate_symbol_intel
@@ -56,6 +59,7 @@ KST = ZoneInfo("Asia/Seoul")
 DEFAULT_EXPERIMENT_DIR = (
     Path(__file__).resolve().parents[3] / "experiments" / "mock-30d"
 )
+_LIVE_DATA_BROKERS = (KiwoomRestClient, HybridMockBroker)
 
 
 def assert_mock_only(settings: Settings) -> None:
@@ -145,9 +149,33 @@ class MockExperimentManager:
     def changelog_path(self) -> Path:
         return self.base_dir / "CHANGELOG.md"
 
-    def _create_broker(self) -> tuple[BrokerClient, bool]:
+    @property
+    def ledger_path(self) -> Path:
+        return self.base_dir / "paper_ledger.json"
+
+    def _create_broker(
+        self, config: ExperimentConfig | None = None
+    ) -> tuple[BrokerClient, bool]:
         if self._injected_broker is not None:
             return self._injected_broker, False
+        if config is not None and config.execution_mode == "hybrid_local":
+            if self.settings.broker_mode == "kiwoom":
+                return (
+                    HybridMockBroker(
+                        KiwoomRestClient(settings=self.settings),
+                        self.ledger_path,
+                        initial_cash=config.local_initial_cash,
+                    ),
+                    True,
+                )
+            return (
+                HybridMockBroker(
+                    PaperBroker(initial_cash=config.local_initial_cash),
+                    self.ledger_path,
+                    initial_cash=config.local_initial_cash,
+                ),
+                False,
+            )
         if self.settings.broker_mode == "kiwoom":
             return KiwoomRestClient(settings=self.settings), True
         return PaperBroker(initial_cash=self.settings.initial_paper_cash), False
@@ -216,7 +244,7 @@ class MockExperimentManager:
     async def _resolve_ref_price(
         self, broker: BrokerClient, symbol: str, fallback_close: float
     ) -> float:
-        if isinstance(broker, KiwoomRestClient):
+        if isinstance(broker, _LIVE_DATA_BROKERS):
             try:
                 price = await broker.get_reference_price(symbol)
                 if price > 0:
@@ -257,7 +285,7 @@ class MockExperimentManager:
                 "message": "KRX regular market hours (09:00-15:25 KST) inactive.",
             }
 
-        broker, should_close = self._create_broker()
+        broker, should_close = self._create_broker(config)
         risk = self._build_risk_manager()
         session_logs: list[TradeActionLog] = []
 
@@ -307,7 +335,7 @@ class MockExperimentManager:
                 if (
                     config.use_global_intel
                     and config.use_investor_flow
-                    and isinstance(broker, KiwoomRestClient)
+                    and isinstance(broker, _LIVE_DATA_BROKERS)
                 ):
                     flow = await broker.get_investor_flow(symbol)
                     if flow is not None:
@@ -429,8 +457,9 @@ class MockExperimentManager:
                         price_weight=config.price_weight,
                     )
                     if config.use_global_intel:
+                        penalty = state.symbol_cooldown_penalties.get(symbol, 0.0)
                         latest_signal, _score, live_detail = news_strat.evaluate_live_signal(
-                            df, intel, symbol, flow=flow
+                            df, intel, symbol, flow=flow, score_penalty=penalty
                         )
                     else:
                         signals = news_strat.generate_signals(df)
@@ -680,7 +709,7 @@ class MockExperimentManager:
                 "publish": publish_result,
             }
         finally:
-            if should_close and isinstance(broker, KiwoomRestClient):
+            if should_close and isinstance(broker, _LIVE_DATA_BROKERS):
                 await broker.aclose()
 
     async def _execute_order(
@@ -843,6 +872,8 @@ class MockExperimentManager:
         top_params: dict[str, float | int | bool],
         intel_regime: str = "NEUTRAL",
         intel_combined_score: float = 0.0,
+        post_mortem: DailyPostMortem | None = None,
+        post_mortem_updates: dict[str, dict[str, Any]] | None = None,
     ) -> TuningRecord:
         prev_strategy = config.strategy
         changes: dict[str, dict[str, Any]] = {}
@@ -902,42 +933,44 @@ class MockExperimentManager:
                 evidence_overfit_risk=str(cur_wf.get("overfit_risk", "MODERATE")),
             )
 
-        # Rule 2 (News-First Adaptive Tuning): keep news_catalyst over stale chart backtests
+        # Rule 2 (News-First Adaptive Tuning): apply EOD post-mortem calibration + regime guards
         if config.strategy == StrategyName.NEWS_CATALYST:
             cur_oos_sharpe = float(cur_wf.get("avg_oos_sharpe", 0.0))
             cur_risk = str(cur_wf.get("overfit_risk", "MODERATE"))
+            orig_thr = config.news_buy_threshold
+            if post_mortem_updates:
+                for key in (
+                    "news_weight",
+                    "flow_weight",
+                    "global_weight",
+                    "price_weight",
+                    "news_buy_threshold",
+                ):
+                    diff = post_mortem_updates.get(key)
+                    if diff is not None and hasattr(config, key):
+                        old_v = getattr(config, key)
+                        new_v = float(diff["to"])
+                        if new_v != old_v:
+                            setattr(config, key, new_v)
+                            changes[key] = {"from": old_v, "to": new_v}
+
             if intel_regime == "RISK_OFF" or (
                 intel_regime == "CAUTION" and intel_combined_score <= -0.20
             ):
                 new_thr = min(0.35, max(config.news_buy_threshold, 0.28))
                 new_sl = min(config.stop_loss_atr_mult, 1.8)
                 if new_thr != config.news_buy_threshold:
-                    changes["news_buy_threshold"] = {
-                        "from": config.news_buy_threshold,
-                        "to": new_thr,
-                    }
                     config.news_buy_threshold = new_thr
+                    if new_thr != orig_thr:
+                        changes["news_buy_threshold"] = {"from": orig_thr, "to": new_thr}
+                    else:
+                        changes.pop("news_buy_threshold", None)
                 if new_sl != config.stop_loss_atr_mult:
                     changes["stop_loss_atr_mult"] = {
                         "from": config.stop_loss_atr_mult,
                         "to": new_sl,
                     }
                     config.stop_loss_atr_mult = new_sl
-                if changes:
-                    return TuningRecord(
-                        date=today,
-                        action="TUNE_PARAMS",
-                        previous_strategy=prev_strategy,
-                        new_strategy=config.strategy,
-                        changes=changes,
-                        reason=(
-                            f"글로벌 매크로/뉴스 경계 국면({intel_regime}, "
-                            f"{intel_combined_score:+.2f})에 맞춰 뉴스 매수 문턱과 "
-                            f"손절선을 강화했습니다."
-                        ),
-                        evidence_oos_sharpe=cur_oos_sharpe,
-                        evidence_overfit_risk=cur_risk,
-                    )
             elif (
                 intel_regime == "RISK_ON"
                 and mdd_pct < 2.0
@@ -951,39 +984,57 @@ class MockExperimentManager:
                     else config.stop_loss_atr_mult
                 )
                 if new_thr != config.news_buy_threshold:
-                    changes["news_buy_threshold"] = {
-                        "from": config.news_buy_threshold,
-                        "to": new_thr,
-                    }
                     config.news_buy_threshold = new_thr
+                    if new_thr != orig_thr:
+                        changes["news_buy_threshold"] = {"from": orig_thr, "to": new_thr}
+                    else:
+                        changes.pop("news_buy_threshold", None)
                 if new_sl != config.stop_loss_atr_mult:
                     changes["stop_loss_atr_mult"] = {
                         "from": config.stop_loss_atr_mult,
                         "to": new_sl,
                     }
                     config.stop_loss_atr_mult = new_sl
-                if changes:
-                    return TuningRecord(
-                        date=today,
-                        action="TUNE_PARAMS",
-                        previous_strategy=prev_strategy,
-                        new_strategy=config.strategy,
-                        changes=changes,
-                        reason=(
-                            f"글로벌 우호 국면(RISK_ON, {intel_combined_score:+.2f}) 및 "
-                            f"안정적 손익을 반영해 뉴스 진입 민감도를 소폭 완화했습니다."
-                        ),
-                        evidence_oos_sharpe=cur_oos_sharpe,
-                        evidence_overfit_risk=cur_risk,
-                    )
 
+            if changes:
+                pm_note = ""
+                if post_mortem is not None:
+                    spread_txt = (
+                        f", 스프레드 {post_mortem.selection_spread_pct:+.2f}%p"
+                        if post_mortem.selection_spread_pct is not None
+                        else ""
+                    )
+                    pm_note = (
+                        f"당일 사후평가 등급 {post_mortem.overall_grade} "
+                        f"(적중률 {post_mortem.hit_rate_pct:.1f}%{spread_txt}) 및 "
+                    )
+                return TuningRecord(
+                    date=today,
+                    action="TUNE_PARAMS",
+                    previous_strategy=prev_strategy,
+                    new_strategy=config.strategy,
+                    changes=changes,
+                    reason=(
+                        f"{pm_note}매크로({intel_regime}, {intel_combined_score:+.2f})를 반영해 "
+                        f"익일 팩터 가중치·진입 기준을 자동 보정했습니다."
+                    ),
+                    evidence_oos_sharpe=cur_oos_sharpe,
+                    evidence_overfit_risk=cur_risk,
+                )
+
+            pm_keep_note = (
+                f" — 사후평가 등급 {post_mortem.overall_grade} "
+                f"(적중률 {post_mortem.hit_rate_pct:.1f}%)"
+                if post_mortem is not None
+                else ""
+            )
             return TuningRecord(
                 date=today,
                 action="KEEP",
                 previous_strategy=prev_strategy,
                 new_strategy=config.strategy,
                 reason=(
-                    f"최신 뉴스·수급 주도형(`news_catalyst`) 유지 — 실시간 뉴스/수급 "
+                    f"최신 뉴스·수급 주도형(`news_catalyst`) 유지{pm_keep_note} · 실시간 뉴스/수급 "
                     f"({intel_regime}, {intel_combined_score:+.2f}) 및 최근 "
                     f"{config.learning_window_days}일 단기 추세 점검 완료."
                 ),
@@ -1119,7 +1170,7 @@ class MockExperimentManager:
         today = now.date().isoformat()
         config = self.load_or_init_config(now)
         state = self.load_state()
-        broker, should_close = self._create_broker()
+        broker, should_close = self._create_broker(config)
         engine = BacktestEngine()
 
         try:
@@ -1156,7 +1207,7 @@ class MockExperimentManager:
                 if (
                     config.use_global_intel
                     and config.use_investor_flow
-                    and isinstance(broker, KiwoomRestClient)
+                    and isinstance(broker, _LIVE_DATA_BROKERS)
                 ):
                     flow = await broker.get_investor_flow(sym)
                     if flow is not None:
@@ -1239,6 +1290,35 @@ class MockExperimentManager:
             else:
                 top_wf, top_params = cur_wf, cur_params
 
+            today_actions = [log for log in state.trade_logs if log.date == today]
+            premarket_plan_for_today = (
+                state.latest_premarket_plan
+                if state.latest_premarket_plan is not None
+                and state.latest_premarket_plan.date == today
+                else None
+            )
+            evaluations_eod = self._build_symbol_evaluations(
+                config=config,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+                score_penalties=state.symbol_cooldown_penalties,
+            )
+            post_mortem, pm_param_updates, symbol_penalties = evaluate_daily_post_mortem(
+                today=today,
+                day_number=self._day_number(config, today),
+                config=config,
+                premarket_plan=premarket_plan_for_today,
+                today_logs=today_actions,
+                ref_prices=ref_prices,
+                frames=frames,
+                intel_eod=intel,
+                flows_eod=flows,
+                evaluations_eod=evaluations_eod,
+            )
+
             tuning = self._apply_guarded_tuning(
                 today=today,
                 config=config,
@@ -1252,6 +1332,8 @@ class MockExperimentManager:
                 top_params=top_params,
                 intel_regime=intel.regime,
                 intel_combined_score=intel.combined_score,
+                post_mortem=post_mortem,
+                post_mortem_updates=pm_param_updates,
             )
 
             trades_today = sum(
@@ -1285,21 +1367,22 @@ class MockExperimentManager:
             state.tuning_history.append(tuning)
             state.tuning_history.sort(key=lambda t: t.date)
 
+            state.post_mortems = [pm for pm in state.post_mortems if pm.date != today]
+            state.post_mortems.append(post_mortem)
+            state.post_mortems.sort(key=lambda pm: pm.date)
+            state.post_mortems = state.post_mortems[-30:]
+            state.next_day_lessons = list(post_mortem.tomorrow_reflections)
+            state.symbol_cooldown_penalties = symbol_penalties
+
             self.save_config(config)
             self.save_state(state)
 
-            premarket_plan_for_today = (
-                state.latest_premarket_plan
-                if state.latest_premarket_plan is not None
-                and state.latest_premarket_plan.date == today
-                else None
-            )
             report_path = self.reports_dir / f"{today}.md"
             report_md = self._render_daily_report(
                 config=config,
                 account=account,
                 snapshot=snapshot,
-                today_logs=[log for log in state.trade_logs if log.date == today],
+                today_logs=today_actions,
                 ranked_strategies=ranked_strategies,
                 cur_wf=cur_wf,
                 top_wf=top_wf,
@@ -1307,11 +1390,11 @@ class MockExperimentManager:
                 intel=intel,
                 flows=flows,
                 premarket_plan=premarket_plan_for_today,
+                post_mortem=post_mortem,
             )
             _atomic_write_text(report_path, report_md)
             self._upsert_changelog(snapshot, tuning)
 
-            today_actions = [log for log in state.trade_logs if log.date == today]
             pub_snap = self._compose_published_snapshot(
                 today=today,
                 session_type="review",
@@ -1325,6 +1408,7 @@ class MockExperimentManager:
                 today_actions=today_actions,
                 snapshot=snapshot,
                 report_markdown=report_md,
+                post_mortem=post_mortem,
             )
             publish_res = await self.report_store.publish_snapshot(pub_snap)
 
@@ -1334,6 +1418,7 @@ class MockExperimentManager:
                 "day_number": snapshot.day_number,
                 "snapshot": snapshot.model_dump(),
                 "tuning": tuning.model_dump(),
+                "post_mortem": post_mortem.model_dump(),
                 "ranked_strategies": ranked_strategies,
                 "global_intel": intel.model_dump(),
                 "investor_flows": {k: v.model_dump() for k, v in flows.items()},
@@ -1341,7 +1426,7 @@ class MockExperimentManager:
                 "publish": publish_res,
             }
         finally:
-            if should_close and isinstance(broker, KiwoomRestClient):
+            if should_close and isinstance(broker, _LIVE_DATA_BROKERS):
                 await broker.aclose()
 
     def _upsert_changelog(self, snapshot: DailySnapshot, tuning: TuningRecord) -> None:
@@ -1377,6 +1462,7 @@ class MockExperimentManager:
         intel: GlobalIntelSnapshot | None = None,
         flows: dict[str, InvestorFlow] | None = None,
         premarket_plan: PreMarketStrategyPlan | None = None,
+        post_mortem: DailyPostMortem | None = None,
     ) -> str:
         lines: list[str] = [
             (
@@ -1430,6 +1516,62 @@ class MockExperimentManager:
                     "",
                 ]
             )
+        if post_mortem is not None:
+            spread_txt = (
+                f"{post_mortem.selection_spread_pct:+.2f}%p"
+                if post_mortem.selection_spread_pct is not None
+                else "N/A"
+            )
+            exec_txt = (
+                f"{post_mortem.executed_buys_avg_return_pct:+.2f}%"
+                if post_mortem.executed_buys_avg_return_pct is not None
+                else "N/A"
+            )
+            lines.extend(
+                [
+                    "## 1. 오늘 전략 사후 평가 (장전 예측 vs 장마감 실제 결과)",
+                    f"- **종합 평가**: {post_mortem.verdict_summary}",
+                    (
+                        f"- **선별 스프레드 (매수후보 vs 보류)**: `{spread_txt}` | "
+                        f"**8종목 평균**: `{post_mortem.universe_avg_return_pct:+.2f}%` | "
+                        f"**실체결 평균**: `{exec_txt}`"
+                    ),
+                    "",
+                    "| 종목 | 장전분류 | 실행 | 장전 → 종가 | 등락 | 판정 | 원인 분석 |",
+                    "| --- | --- | --- | --- | ---: | --- | --- |",
+                ]
+            )
+            for rev in post_mortem.stock_reviews:
+                clean_cause = rev.mismatch_cause.replace("|", "/")
+                lines.append(
+                    f"| {rev.name} ({rev.symbol}) | `{rev.planned_category}` | "
+                    f"`{rev.executed_action}` | {rev.planned_price:,.0f}원 → "
+                    f"{rev.close_price:,.0f}원 | {rev.intraday_return_pct:+.2f}% | "
+                    f"**{rev.verdict_label}** | {clean_cause} |"
+                )
+            lines.extend(
+                [
+                    "",
+                    "| 4대 요인 | 표본 | 정합도 | 방향 적중률 | 가중치 조정 | 진단 |",
+                    "| --- | ---: | ---: | ---: | --- | --- |",
+                ]
+            )
+            for fd in post_mortem.factor_diagnostics:
+                lines.append(
+                    f"| {fd.label} | {fd.sample_count} | {fd.alignment_score:+.3f} | "
+                    f"{fd.directional_hit_rate_pct:.1f}% | "
+                    f"{fd.current_weight * 100:.0f}% → {fd.next_weight * 100:.0f}% | "
+                    f"{fd.diagnosis} |"
+                )
+            if post_mortem.root_causes:
+                lines.extend(["", "- **예상과 달랐던 핵심 원인**:"])
+                for cause in post_mortem.root_causes:
+                    lines.append(f"  - {cause}")
+            if post_mortem.tomorrow_reflections:
+                lines.extend(["- **내일 투자 자동 반영**:"])
+                for ref in post_mortem.tomorrow_reflections:
+                    lines.append(f"  - {ref}")
+            lines.append("")
         if intel is not None:
             lines.extend(
                 [
@@ -1579,6 +1721,7 @@ class MockExperimentManager:
         flows: dict[str, InvestorFlow],
         ref_prices: dict[str, float],
         today_actions: list[TradeActionLog],
+        score_penalties: dict[str, float] | None = None,
     ) -> list[SymbolEvaluationSummary]:
         action_by_symbol: dict[str, TradeActionLog] = {}
         for log in today_actions:
@@ -1605,9 +1748,18 @@ class MockExperimentManager:
             composite_score = 0.0
             signal = 0
             eval_detail = ""
+            components: dict[str, float | None] = {
+                "news": 0.0,
+                "flow": None,
+                "global": 0.0,
+                "price": 0.0,
+            }
             if df is not None and not df.empty:
-                signal, composite_score, eval_detail = news_strat.evaluate_live_signal(
-                    df, intel, sym, flow=flow
+                penalty = (score_penalties or {}).get(sym, 0.0)
+                signal, composite_score, eval_detail, components = (
+                    news_strat.compute_live_components(
+                        df, intel, sym, flow=flow, score_penalty=penalty
+                    )
                 )
 
             logged = action_by_symbol.get(sym)
@@ -1636,6 +1788,8 @@ class MockExperimentManager:
                     symbol_news_bias=sym_news.bias if sym_news else "NEUTRAL",
                     top_headline=sym_news.top_headline if sym_news else "",
                     flow_score=flow.flow_score if flow else None,
+                    global_score=float(components.get("global") or 0.0),
+                    price_score=float(components.get("price") or 0.0),
                     flow_summary=flow.summary if flow else "",
                     detail=detail,
                 )
@@ -1658,6 +1812,7 @@ class MockExperimentManager:
         snapshot: DailySnapshot | None = None,
         report_markdown: str | None = None,
         premarket_plan: PreMarketStrategyPlan | None = None,
+        post_mortem: DailyPostMortem | None = None,
     ) -> PublishedReportSnapshot:
         if snapshot is not None:
             daily_ret = snapshot.daily_return_pct
@@ -1690,8 +1845,13 @@ class MockExperimentManager:
             mdd = ((peak - account.total_equity) / peak * 100.0) if peak > 0 else 0.0
 
         invested = round(sum(p.market_value for p in account.positions), 2)
+        account_label = (
+            "하이브리드 모의계좌 (키움 실시간 시세·수급 + 로컬 체결)"
+            if config.execution_mode == "hybrid_local"
+            else "키움 모의투자 (KIWOOM_ENV=mock)"
+        )
         account_overview = ReportAccountOverview(
-            account_label="키움 모의투자 (KIWOOM_ENV=mock)",
+            account_label=account_label,
             total_equity=round(account.total_equity, 2),
             cash=round(account.cash, 2),
             invested_value=invested,
@@ -1727,6 +1887,7 @@ class MockExperimentManager:
             flows=flows,
             ref_prices=ref_prices,
             today_actions=today_actions,
+            score_penalties=state.symbol_cooldown_penalties,
         )
         order_actions = {
             "ORDER_BUY",
@@ -1773,6 +1934,13 @@ class MockExperimentManager:
         else:
             report_phase = "postmarket_review"
 
+        resolved_pm = post_mortem
+        if resolved_pm is None and state.post_mortems:
+            today_pm = next(
+                (pm for pm in reversed(state.post_mortems) if pm.date == today), None
+            )
+            resolved_pm = today_pm or state.post_mortems[-1]
+
         return PublishedReportSnapshot(
             available=True,
             source="local_disk",
@@ -1786,6 +1954,8 @@ class MockExperimentManager:
             last_session_type=session_type,
             report_phase=report_phase,
             premarket_plan=resolved_plan,
+            latest_post_mortem=resolved_pm,
+            post_mortem_history=list(state.post_mortems[-14:]),
             account=account_overview,
             strategy=strategy_summary,
             global_intel=intel,
@@ -1816,6 +1986,7 @@ class MockExperimentManager:
         flows: dict[str, InvestorFlow],
         ref_prices: dict[str, float],
         evaluations: list[SymbolEvaluationSummary],
+        state: ExperimentState | None = None,
     ) -> PreMarketStrategyPlan:
         stop_mult = self._stop_multiplier_for_intel(intel)
         eff_sl_mult = config.stop_loss_atr_mult * stop_mult
@@ -1872,6 +2043,8 @@ class MockExperimentManager:
                     composite_score=ev.composite_score,
                     news_score=ev.symbol_news_score,
                     flow_score=ev.flow_score,
+                    global_score=ev.global_score,
+                    price_score=ev.price_score,
                     atr_stop_price=stop_px,
                     rationale=rationale,
                     top_headline=ev.top_headline,
@@ -1886,6 +2059,8 @@ class MockExperimentManager:
                     composite_score=ev.composite_score,
                     news_score=ev.symbol_news_score,
                     flow_score=ev.flow_score,
+                    global_score=ev.global_score,
+                    price_score=ev.price_score,
                     atr_stop_price=stop_px,
                     rationale=rationale,
                     top_headline=ev.top_headline,
@@ -1900,6 +2075,8 @@ class MockExperimentManager:
                     composite_score=ev.composite_score,
                     news_score=ev.symbol_news_score,
                     flow_score=ev.flow_score,
+                    global_score=ev.global_score,
+                    price_score=ev.price_score,
                     atr_stop_price=stop_px,
                     rationale=rationale,
                     top_headline=ev.top_headline,
@@ -1980,8 +2157,24 @@ class MockExperimentManager:
                 f"리스크 방어: ATR 손절 {round(eff_sl_mult, 2)}x / "
                 f"트레일링 {eff_ts}x (외국인·기관 동반 순매도·대형 악재 뉴스 시 매수 차단)"
             ),
-            "실행 안전장치: KIWOOM_ENV=mock · LIVE_TRADING_ENABLED=false",
+            (
+                "실행 안전장치: 하이브리드 모의체결 (키움 실시간 시세·수급 + 로컬 원장) "
+                "· KIWOOM_ENV=mock · LIVE_TRADING_ENABLED=false"
+                if config.execution_mode == "hybrid_local"
+                else "실행 안전장치: KIWOOM_ENV=mock · LIVE_TRADING_ENABLED=false"
+            ),
         ]
+
+        carried_lessons = list(state.next_day_lessons) if state is not None else []
+        prev_grade = ""
+        if state is not None:
+            prior_pms = [pm for pm in state.post_mortems if pm.date < today]
+            if prior_pms:
+                last_pm = prior_pms[-1]
+                prev_grade = (
+                    f"{last_pm.date} 등급 {last_pm.overall_grade} "
+                    f"(적중률 {last_pm.hit_rate_pct:.1f}%)"
+                )
 
         return PreMarketStrategyPlan(
             date=today,
@@ -1994,6 +2187,8 @@ class MockExperimentManager:
             watch_list=watch_list,
             avoid_or_sell_list=avoid_or_sell_list,
             execution_rules=execution_rules,
+            carried_over_lessons=carried_lessons,
+            previous_review_grade=prev_grade,
         )
 
     @staticmethod
@@ -2055,6 +2250,12 @@ class MockExperimentManager:
         lines.extend(["", "## [1부 · 장 시작 전] 09:20 자동매매 실행 가드레일"])
         for rule in plan.execution_rules:
             lines.append(f"- {rule}")
+        if plan.carried_over_lessons:
+            lines.extend(["", "## [1부 · 장 시작 전] 전일 복기 교훈 및 반영 사항"])
+            if plan.previous_review_grade:
+                lines.append(f"- **전일 평가 결과**: {plan.previous_review_grade}")
+            for lesson in plan.carried_over_lessons:
+                lines.append(f"- {lesson}")
         if account.positions:
             lines.extend(["", "## 현재 보유 포지션 점검"])
             for pos in account.positions:
@@ -2075,7 +2276,7 @@ class MockExperimentManager:
         today = now.date().isoformat()
         config = self.load_or_init_config(now)
         state = self.load_state()
-        broker, should_close = self._create_broker()
+        broker, should_close = self._create_broker(config)
 
         try:
             intel = (
@@ -2107,7 +2308,7 @@ class MockExperimentManager:
                 if (
                     config.use_global_intel
                     and config.use_investor_flow
-                    and isinstance(broker, KiwoomRestClient)
+                    and isinstance(broker, _LIVE_DATA_BROKERS)
                 ):
                     flow = await broker.get_investor_flow(sym)
                     if flow is not None:
@@ -2121,6 +2322,7 @@ class MockExperimentManager:
                 flows=flows,
                 ref_prices=ref_prices,
                 today_actions=today_actions,
+                score_penalties=state.symbol_cooldown_penalties,
             )
             plan = self._build_premarket_plan(
                 today=today,
@@ -2130,6 +2332,7 @@ class MockExperimentManager:
                 flows=flows,
                 ref_prices=ref_prices,
                 evaluations=evaluations,
+                state=state,
             )
             state.latest_premarket_plan = plan
             self.save_state(state)
@@ -2173,7 +2376,7 @@ class MockExperimentManager:
                 "publish": publish_res,
             }
         finally:
-            if should_close and isinstance(broker, KiwoomRestClient):
+            if should_close and isinstance(broker, _LIVE_DATA_BROKERS):
                 await broker.aclose()
 
     async def publish_latest_snapshot(
@@ -2185,7 +2388,7 @@ class MockExperimentManager:
         today = now.date().isoformat()
         config = self.load_or_init_config(now)
         state = self.load_state()
-        broker, should_close = self._create_broker()
+        broker, should_close = self._create_broker(config)
 
         try:
             intel = (
@@ -2211,7 +2414,7 @@ class MockExperimentManager:
                 if (
                     config.use_global_intel
                     and config.use_investor_flow
-                    and isinstance(broker, KiwoomRestClient)
+                    and isinstance(broker, _LIVE_DATA_BROKERS)
                 ):
                     flow = await broker.get_investor_flow(sym)
                     if flow is not None:
@@ -2241,7 +2444,7 @@ class MockExperimentManager:
                 "publish": publish_res,
             }
         finally:
-            if should_close and isinstance(broker, KiwoomRestClient):
+            if should_close and isinstance(broker, _LIVE_DATA_BROKERS):
                 await broker.aclose()
 
     async def get_market_intel_snapshot(self) -> dict[str, Any]:
@@ -2249,15 +2452,15 @@ class MockExperimentManager:
         intel = await self.intel_service.get_snapshot(force_refresh=True)
         config = self.load_or_init_config()
         flows: dict[str, Any] = {}
-        broker, should_close = self._create_broker()
+        broker, should_close = self._create_broker(config)
         try:
-            if isinstance(broker, KiwoomRestClient):
+            if isinstance(broker, _LIVE_DATA_BROKERS):
                 for sym in config.symbols:
                     flow = await broker.get_investor_flow(sym)
                     if flow is not None:
                         flows[sym] = flow.model_dump()
         finally:
-            if should_close and isinstance(broker, KiwoomRestClient):
+            if should_close and isinstance(broker, _LIVE_DATA_BROKERS):
                 await broker.aclose()
 
         return {

@@ -1,0 +1,448 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from app.broker.paper_broker import PaperBroker
+from app.config import Settings
+from app.experiment.manager import MockExperimentManager
+from app.experiment.models import (
+    ExperimentConfig,
+    PreMarketStockPlan,
+    PreMarketStrategyPlan,
+    SymbolEvaluationSummary,
+    TradeActionLog,
+)
+from app.experiment.post_mortem import evaluate_daily_post_mortem
+from app.experiment.report_store import ReportBlobStore
+from app.market_intel.models import (
+    GlobalIntelSnapshot,
+    InvestorFlow,
+    MacroIndicator,
+    SymbolNewsSummary,
+)
+from app.market_intel.service import GlobalMarketIntelService
+from app.models.schemas import Candle
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _sample_candles(symbol: str, last_close: float) -> list[Candle]:
+    return [
+        Candle(
+            date=f"2026-12-0{idx}" if idx < 10 else f"2026-12-{idx}",
+            open=last_close,
+            high=last_close * 1.01,
+            low=last_close * 0.99,
+            close=last_close,
+            volume=150_000,
+        )
+        for idx in range(1, 10)
+    ]
+
+
+def test_post_mortem_diagnoses_hit_miss_loss_miss_opp_and_legacy_rationale() -> None:
+    cfg = ExperimentConfig(
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        symbols=["005930", "000660", "005380", "068270"],
+        news_weight=0.40,
+        flow_weight=0.25,
+        global_weight=0.20,
+        price_weight=0.15,
+        news_buy_threshold=0.22,
+    )
+    premarket_plan = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="SELECTIVE_BUY",
+        stance_label="경계 속 선별 매수",
+        headline_summary="테스트 브리핑",
+        buy_candidates=[
+            # Will HIT (+2.5%), all factors positive
+            PreMarketStockPlan(
+                symbol="005380",
+                name="현대차",
+                current_price=100_000.0,
+                category="BUY_CANDIDATE",
+                composite_score=0.35,
+                news_score=0.40,
+                flow_score=0.50,
+                global_score=0.20,
+                price_score=0.25,
+                atr_stop_price=95_000.0,
+                rationale="뉴스 +0.40 · 매크로 +0.20 · 단기20일 +0.25",
+            ),
+            # Will MISS_LOSS (-3.2%) -> triggers intraday flow reversal + 1-day penalty (-0.08)
+            PreMarketStockPlan(
+                symbol="068270",
+                name="셀트리온",
+                current_price=200_000.0,
+                category="BUY_CANDIDATE",
+                composite_score=0.28,
+                news_score=0.30,
+                flow_score=0.60,
+                # Leave global_score/price_score at 0.0 to exercise legacy rationale parser!
+                global_score=0.0,
+                price_score=0.0,
+                atr_stop_price=190_000.0,
+                rationale=(
+                    "뉴스 +0.30 | 종합 +0.28 "
+                    "[종목뉴스 +0.30 · 수급 +0.60 · 매크로 -0.15 · 단기20일 +0.20]"
+                ),
+            ),
+        ],
+        watch_list=[
+            PreMarketStockPlan(
+                symbol="005930",
+                name="삼성전자",
+                current_price=180_000.0,
+                category="WATCH",
+                composite_score=0.05,
+                news_score=0.0,
+                flow_score=0.0,
+                global_score=0.0,
+                price_score=0.0,
+                atr_stop_price=170_000.0,
+                rationale="중립 관망",
+            ),
+        ],
+        avoid_or_sell_list=[
+            # Avoided due to lagged 3-day negative flow (-0.80), rallies +3.0% -> MISS_OPPORTUNITY
+            PreMarketStockPlan(
+                symbol="000660",
+                name="SK하이닉스",
+                current_price=1_000_000.0,
+                category="AVOID_OR_SELL",
+                composite_score=-0.30,
+                news_score=-0.10,
+                flow_score=-0.80,
+                global_score=-0.20,
+                price_score=-0.20,
+                atr_stop_price=950_000.0,
+                rationale="뉴스 -0.10 · 매크로 -0.20 · 단기20일 -0.20",
+            ),
+        ],
+    )
+    today_logs = [
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="005380",
+            symbol_name="현대차",
+            action="ORDER_BUY",
+            quantity=10,
+            price=100_000.0,
+        ),
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="068270",
+            symbol_name="셀트리온",
+            action="ORDER_BUY",
+            quantity=10,
+            price=200_000.0,
+        ),
+    ]
+    ref_prices = {
+        "005380": 102_500.0,  # +2.5% HIT
+        "068270": 193_600.0,  # -3.2% MISS_LOSS
+        "005930": 180_900.0,  # +0.5% NEUTRAL
+        "000660": 1_030_000.0,  # +3.0% MISS_OPPORTUNITY
+    }
+    frames = {
+        sym: pd.DataFrame([c.model_dump() for c in _sample_candles(sym, px)])
+        for sym, px in ref_prices.items()
+    }
+    flows_eod = {
+        "068270": InvestorFlow(
+            symbol="068270",
+            date="2026-12-10",
+            foreign_net_1d=-80_000,
+            institution_net_1d=-30_000,
+            foreign_net_3d=-10_000,
+            institution_net_3d=-5_000,
+            flow_score=-0.35,  # dropped by 0.95 vs morning +0.60
+            summary="장중 외국인·기관 동반 이탈",
+        )
+    }
+    intel_eod = GlobalIntelSnapshot(
+        fetched_at="2026-12-10T06:45:00Z",
+        regime="CAUTION",
+        combined_score=0.02,
+    )
+    post_mortem, updates, penalties = evaluate_daily_post_mortem(
+        today="2026-12-10",
+        day_number=1,
+        config=cfg,
+        premarket_plan=premarket_plan,
+        today_logs=today_logs,
+        ref_prices=ref_prices,
+        frames=frames,
+        intel_eod=intel_eod,
+        flows_eod=flows_eod,
+        evaluations_eod=[
+            SymbolEvaluationSummary(symbol=sym, name=sym, price=px, action="HOLD")
+            for sym, px in ref_prices.items()
+        ],
+    )
+
+    by_sym = {r.symbol: r for r in post_mortem.stock_reviews}
+    assert by_sym["005380"].verdict == "HIT"
+    assert by_sym["068270"].verdict == "MISS_LOSS"
+    assert "장중 수급 이탈" in by_sym["068270"].mismatch_cause
+    # Legacy rationale parsing populated global_score (-0.15) and price_score (+0.20)
+    assert by_sym["068270"].global_score == pytest.approx(-0.15)
+    assert by_sym["068270"].price_score == pytest.approx(0.20)
+    assert by_sym["000660"].verdict == "MISS_OPPORTUNITY"
+    assert "후행 3일 수급 왜곡" in by_sym["000660"].mismatch_cause
+    assert by_sym["005930"].verdict == "NEUTRAL"
+
+    # 1-day penalty assigned to 068270 (-3.2% <= -3.0% -> -0.08)
+    assert penalties == {"068270": pytest.approx(-0.08)}
+
+    # Factor weight sum stays exact 1.00 within bounds
+    next_weights = {fd.factor: fd.next_weight for fd in post_mortem.factor_diagnostics}
+    assert sum(next_weights.values()) == pytest.approx(1.00, abs=1e-6)
+    assert 0.20 <= next_weights["news"] <= 0.55
+    assert 0.10 <= next_weights["flow"] <= 0.40
+    assert 0.10 <= next_weights["global"] <= 0.35
+    assert 0.08 <= next_weights["price"] <= 0.30
+    assert post_mortem.selection_spread_pct == pytest.approx(-3.35)
+    assert any("068270" in ref for ref in post_mortem.tomorrow_reflections)
+    assert updates is not None
+
+
+def test_post_mortem_threshold_tightens_and_relaxes() -> None:
+    cfg = ExperimentConfig(
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        symbols=["005930", "000660", "005380", "068270"],
+        news_buy_threshold=0.22,
+    )
+    intel_ok = GlobalIntelSnapshot(fetched_at="2026-12-10T06:45:00Z", regime="NEUTRAL")
+    # Case 1: MISS_LOSS & buy_avg < -0.5 -> threshold tightens +0.02 (0.24)
+    plan_loss = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        buy_candidates=[
+            PreMarketStockPlan(
+                symbol="005380",
+                name="현대차",
+                current_price=100_000.0,
+                category="BUY_CANDIDATE",
+                composite_score=0.25,
+                news_score=0.20,
+                flow_score=0.20,
+                global_score=0.05,
+                price_score=0.05,
+                atr_stop_price=95_000.0,
+                rationale="테스트",
+            )
+        ],
+        watch_list=[
+            PreMarketStockPlan(
+                symbol=sym,
+                name=sym,
+                current_price=100_000.0,
+                category="WATCH",
+                composite_score=0.0,
+                news_score=0.0,
+                flow_score=0.0,
+                atr_stop_price=95_000.0,
+                rationale="테스트",
+            )
+            for sym in ("005930", "000660", "068270")
+        ],
+    )
+    _, updates_loss, _ = evaluate_daily_post_mortem(
+        today="2026-12-10",
+        day_number=1,
+        config=cfg,
+        premarket_plan=plan_loss,
+        today_logs=[],
+        ref_prices={
+            "005380": 98_000.0,  # -2.0%
+            "005930": 100_000.0,
+            "000660": 100_000.0,
+            "068270": 100_000.0,
+        },
+        frames={s: pd.DataFrame() for s in cfg.symbols},
+        intel_eod=intel_ok,
+        flows_eod={},
+        evaluations_eod=[],
+    )
+    assert updates_loss["news_buy_threshold"] == {"from": 0.22, "to": 0.24}
+
+    # Case 2: 2 MISS_OPPORTUNITY and 0 MISS_LOSS -> threshold relaxes -0.02 (0.20)
+    plan_opp = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="CAUTIOUS_WATCH",
+        stance_label="테스트",
+        headline_summary="테스트",
+        avoid_or_sell_list=[
+            PreMarketStockPlan(
+                symbol=sym,
+                name=sym,
+                current_price=100_000.0,
+                category="AVOID_OR_SELL",
+                composite_score=0.18,
+                news_score=0.10,
+                flow_score=0.10,
+                atr_stop_price=95_000.0,
+                rationale="테스트",
+            )
+            for sym in ("005930", "000660")
+        ],
+        watch_list=[
+            PreMarketStockPlan(
+                symbol=sym,
+                name=sym,
+                current_price=100_000.0,
+                category="WATCH",
+                composite_score=0.0,
+                news_score=0.0,
+                flow_score=0.0,
+                atr_stop_price=95_000.0,
+                rationale="테스트",
+            )
+            for sym in ("005380", "068270")
+        ],
+    )
+    _, updates_opp, _ = evaluate_daily_post_mortem(
+        today="2026-12-10",
+        day_number=1,
+        config=cfg,
+        premarket_plan=plan_opp,
+        today_logs=[],
+        ref_prices={
+            "005930": 103_000.0,
+            "000660": 102_500.0,
+            "005380": 100_000.0,
+            "068270": 100_000.0,
+        },
+        frames={s: pd.DataFrame() for s in cfg.symbols},
+        intel_eod=intel_ok,
+        flows_eod={},
+        evaluations_eod=[],
+    )
+    assert updates_opp["news_buy_threshold"] == {"from": 0.22, "to": 0.20}
+
+
+class _StubIntelService(GlobalMarketIntelService):
+    def __init__(self, snapshot: GlobalIntelSnapshot) -> None:
+        super().__init__(enabled=False)
+        self._snap = snapshot
+
+    async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+        return self._snap
+
+
+async def test_two_day_self_learning_loop_end_to_end(tmp_path: Path) -> None:
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Seed positive buy candidate on 005380 and make 005380 drop on Day 1 close
+    intel_snap = GlobalIntelSnapshot(
+        fetched_at="2026-12-10T00:00:00Z",
+        regime="NEUTRAL",
+        combined_score=0.10,
+        macro_indicators=[
+            MacroIndicator(
+                symbol="^GSPC", name="S&P 500", price=7000.0, change_1d_pct=0.2, change_5d_pct=0.5
+            )
+        ],
+        symbol_news={
+            "005380": SymbolNewsSummary(
+                symbol="005380",
+                name="현대차",
+                sentiment_score=0.55,
+                headline_count=3,
+                bias="BULLISH",
+                top_headline="현대차 신차 호조",
+                top_source="매일경제",
+                catalysts=["호조"],
+            ),
+            "000660": SymbolNewsSummary(
+                symbol="000660",
+                name="SK하이닉스",
+                sentiment_score=-0.65,
+                headline_count=3,
+                bias="BEARISH",
+                top_headline="SK하이닉스 수요 둔화 우려",
+                top_source="뉴스핌",
+                catalysts=["우려"],
+            ),
+        },
+    )
+    settings = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        blob_read_write_token="",
+        blob_store_id="",
+        initial_paper_cash=100_000_000.0,
+        max_single_order_krw=10_000_000.0,
+        max_daily_loss_pct=3.0,
+        max_position_weight_pct=40.0,
+    )
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=_StubIntelService(intel_snap),
+        report_store=store,
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-10",
+            end_date="2027-01-09",
+            symbols=["005930", "000660", "035420", "005380"],
+            execution_mode="hybrid_local",
+        )
+    )
+
+    # Day 1 08:30 premarket briefing
+    day1_morning = datetime(2026, 12, 10, 8, 30, tzinfo=KST)
+    await mgr.run_premarket_briefing(now_kst=day1_morning)
+
+    # Simulate Day 1 close drop for buy candidate 005380 (-3.5%) & rally for avoided 000660 (+2.5%)
+    for sym, mult in (("005380", 0.965), ("000660", 1.025)):
+        prev_q = broker._quotes[sym]
+        new_px = round(prev_q.price * mult, 0)
+        broker._quotes[sym] = prev_q.model_copy(update={"price": new_px})
+        broker._candles[sym][-1] = broker._candles[sym][-1].model_copy(update={"close": new_px})
+
+    # Day 1 15:45 review -> grades, adjusts weights/threshold, stores cooldown penalty & lessons
+    day1_evening = datetime(2026, 12, 10, 15, 45, tzinfo=KST)
+    rev1 = await mgr.run_review_and_improve(now_kst=day1_evening)
+    assert rev1["status"] == "REVIEWED"
+    pm_dict = rev1["post_mortem"]
+    assert pm_dict["date"] == "2026-12-10"
+    assert len(pm_dict["tomorrow_reflections"]) >= 1
+
+    state_after = mgr.load_state()
+    assert len(state_after.post_mortems) == 1
+    assert state_after.next_day_lessons == pm_dict["tomorrow_reflections"]
+    assert "005380" in state_after.symbol_cooldown_penalties
+    assert state_after.symbol_cooldown_penalties["005380"] == pytest.approx(-0.08)
+
+    md_text = Path(rev1["report_path"]).read_text(encoding="utf-8")
+    assert "오늘 전략 사후 평가 (장전 예측 vs 장마감 실제 결과)" in md_text
+    assert "내일 투자 자동 반영" in md_text
+
+    # Day 2 08:30 premarket carries over Day 1 lessons, grade, and 1-day penalty
+    day2_morning = datetime(2026, 12, 11, 8, 30, tzinfo=KST)
+    pre2 = await mgr.run_premarket_briefing(now_kst=day2_morning)
+    plan2 = pre2["premarket_plan"]
+    assert plan2["carried_over_lessons"] == pm_dict["tomorrow_reflections"]
+    assert "2026-12-10 등급" in plan2["previous_review_grade"]
+
+    snap2 = await store.load_snapshot("2026-12-11")
+    assert snap2 is not None
+    assert snap2.latest_post_mortem is not None
+    assert snap2.latest_post_mortem.date == "2026-12-10"
+    hyundai_eval = next(e for e in snap2.symbol_evaluations if e.symbol == "005380")
+    assert "전일 오판 교정" in hyundai_eval.detail

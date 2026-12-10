@@ -13,9 +13,11 @@ import {
 
 import { formatKRW, formatSignedKRW, formatSignedPct, krxColorClass } from "@/lib/format";
 import type {
+  DailyPostMortem,
   ExperimentReportResponse,
   PreMarketStrategyPlan,
   PublishedReportSnapshot,
+  StockPostMortem,
 } from "@/lib/types";
 
 interface DailyReportDashboardProps {
@@ -107,6 +109,26 @@ function stanceBadgeStyle(stance: PreMarketStrategyPlan["market_stance"]): strin
   if (stance === "AGGRESSIVE") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
   if (stance === "SELECTIVE_BUY") return "border-amber-500/40 bg-amber-500/15 text-amber-200";
   return "border-slate-600 bg-slate-800 text-slate-200";
+}
+
+function gradeBadgeStyle(grade: DailyPostMortem["overall_grade"]): string {
+  if (grade === "A") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  if (grade === "B") return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+  if (grade === "C") return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+  return "border-red-500/40 bg-red-500/15 text-red-300";
+}
+
+function postMortemVerdictStyle(verdict: StockPostMortem["verdict"]): string {
+  if (verdict === "HIT") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  if (verdict === "MISS_LOSS") return "border-red-500/40 bg-red-500/15 text-red-300";
+  if (verdict === "MISS_OPPORTUNITY") return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+  return "border-slate-700 bg-slate-800 text-slate-300";
+}
+
+function plannedCategoryLabel(category: StockPostMortem["planned_category"]): string {
+  if (category === "BUY_CANDIDATE") return "매수후보";
+  if (category === "AVOID_OR_SELL") return "주의/보류";
+  return "중립관망";
 }
 
 function EquityProgressChart({ snapshot }: { snapshot: PublishedReportSnapshot }) {
@@ -423,6 +445,208 @@ export function DailyReportDashboard({
               {report.premarket_plan.execution_rules.join(" · ")}
             </div>
           )}
+
+          {report.premarket_plan.carried_over_lessons &&
+            report.premarket_plan.carried_over_lessons.length > 0 && (
+              <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs">
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-200">전일 복기 반영 교훈</span>
+                  {report.premarket_plan.previous_review_grade && (
+                    <span className="rounded border border-amber-400/30 bg-slate-950/70 px-2 py-0.5 text-[11px] text-amber-200">
+                      {report.premarket_plan.previous_review_grade}
+                    </span>
+                  )}
+                </div>
+                <ul className="space-y-0.5 text-[11px] text-slate-200">
+                  {report.premarket_plan.carried_over_lessons.map((lesson) => (
+                    <li key={lesson}>• {lesson}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+        </section>
+      )}
+
+      {/* Strategy Post-Mortem & Next-Day Self-Learning Section */}
+      {report.latest_post_mortem ? (
+        <section
+          aria-label="오늘 전략 사후 평가 및 내일 투자 반영"
+          className="rounded-xl border border-emerald-500/30 bg-slate-900/80 p-4"
+        >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                오늘 전략 사후 평가 &amp; 내일 투자 반영 (예측 vs 실제)
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-300">
+                {report.latest_post_mortem.verdict_summary}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300">
+                평가일 {report.latest_post_mortem.date}
+              </span>
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${gradeBadgeStyle(
+                  report.latest_post_mortem.overall_grade
+                )}`}
+              >
+                등급 {report.latest_post_mortem.overall_grade}
+              </span>
+            </div>
+          </div>
+
+          <div className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <p className="text-[11px] text-slate-400">예측 방향 적중률</p>
+              <p className="mt-1 text-lg font-bold text-emerald-300">
+                {report.latest_post_mortem.hit_rate_pct.toFixed(1)}%
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <p className="text-[11px] text-slate-400">매수후보 vs 보류 스프레드</p>
+              <p
+                className={`mt-1 text-lg font-bold ${
+                  report.latest_post_mortem.selection_spread_pct != null
+                    ? krxColorClass(report.latest_post_mortem.selection_spread_pct)
+                    : "text-slate-300"
+                }`}
+              >
+                {report.latest_post_mortem.selection_spread_pct != null
+                  ? `${report.latest_post_mortem.selection_spread_pct >= 0 ? "+" : ""}${report.latest_post_mortem.selection_spread_pct.toFixed(2)}%p`
+                  : "N/A"}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <p className="text-[11px] text-slate-400">실제 매수 평균 수익률</p>
+              <p
+                className={`mt-1 text-lg font-bold ${
+                  report.latest_post_mortem.executed_buys_avg_return_pct != null
+                    ? krxColorClass(report.latest_post_mortem.executed_buys_avg_return_pct)
+                    : "text-slate-300"
+                }`}
+              >
+                {report.latest_post_mortem.executed_buys_avg_return_pct != null
+                  ? formatSignedPct(report.latest_post_mortem.executed_buys_avg_return_pct)
+                  : "체결 없음"}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <p className="text-[11px] text-slate-400">8종목 평균 등락</p>
+              <p
+                className={`mt-1 text-lg font-bold ${krxColorClass(
+                  report.latest_post_mortem.universe_avg_return_pct
+                )}`}
+              >
+                {formatSignedPct(report.latest_post_mortem.universe_avg_return_pct)}
+              </p>
+            </div>
+          </div>
+
+          <div className="mb-4 overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+            <p className="mb-2 text-xs font-semibold text-slate-200">종목별 예측 vs 실제 채점표</p>
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                  <th className="py-1.5 pr-2">종목</th>
+                  <th className="py-1.5 pr-2">장전분류</th>
+                  <th className="py-1.5 pr-2 text-right">장전가 → 종가</th>
+                  <th className="py-1.5 pr-2 text-right">등락</th>
+                  <th className="py-1.5 pr-2">판정</th>
+                  <th className="py-1.5">예상과 달랐던 원인 / 적중 근거</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {report.latest_post_mortem.stock_reviews.map((rev) => (
+                  <tr key={rev.symbol}>
+                    <td className="py-2 pr-2 font-medium text-slate-100">
+                      {rev.name} <span className="text-slate-500">({rev.symbol})</span>
+                    </td>
+                    <td className="py-2 pr-2 text-[11px] text-slate-300">
+                      {plannedCategoryLabel(rev.planned_category)}
+                      <span className="ml-1 text-slate-500">({rev.executed_action})</span>
+                    </td>
+                    <td className="py-2 pr-2 text-right text-slate-300">
+                      {formatKRW(rev.planned_price)} → {formatKRW(rev.close_price)}
+                    </td>
+                    <td className={`py-2 pr-2 text-right font-semibold ${krxColorClass(rev.intraday_return_pct)}`}>
+                      {formatSignedPct(rev.intraday_return_pct)}
+                    </td>
+                    <td className="py-2 pr-2">
+                      <span
+                        className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${postMortemVerdictStyle(
+                          rev.verdict
+                        )}`}
+                      >
+                        {rev.verdict_label}
+                      </span>
+                    </td>
+                    <td className="py-2 text-[11px] text-slate-300">{rev.mismatch_cause}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {report.latest_post_mortem.factor_diagnostics.length > 0 && (
+            <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {report.latest_post_mortem.factor_diagnostics.map((fd) => (
+                <div
+                  key={fd.factor}
+                  className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between font-semibold text-slate-100">
+                    <span>{fd.label}</span>
+                    <span className="text-[11px] text-emerald-300">
+                      {Math.round(fd.current_weight * 100)}% → {Math.round(fd.next_weight * 100)}%
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    적중률 {fd.directional_hit_rate_pct.toFixed(0)}% · 정합도{" "}
+                    {fd.alignment_score >= 0 ? "+" : ""}
+                    {fd.alignment_score.toFixed(2)} (표본 {fd.sample_count})
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-300">{fd.diagnosis}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs">
+              <p className="mb-1.5 font-semibold text-slate-200">예상과 달랐던 핵심 원인</p>
+              <ul className="space-y-1 text-[11px] text-slate-300">
+                {report.latest_post_mortem.root_causes.map((cause) => (
+                  <li key={cause}>• {cause}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs">
+              <p className="mb-1.5 font-semibold text-emerald-300">내일 투자 자동 반영</p>
+              <ul className="space-y-1 text-[11px] text-slate-200">
+                {report.latest_post_mortem.tomorrow_reflections.map((ref) => (
+                  <li key={ref}>• {ref}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section
+          aria-label="전략 사후 평가 대기 안내"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              오늘 전략 사후 평가 &amp; 내일 투자 반영 (예측 vs 실제)
+            </h3>
+            <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 text-[11px] text-slate-300">
+              15:45 KST 장 마감 후 자동 채점 예정
+            </span>
+          </div>
+          <p className="mt-1.5 text-slate-400">
+            장 마감(15:45 KST) 리포트 실행 시 오늘 8종목 장전 전략·체결 결과를 실제 종가와 대조하여 예측 적중/오판 원인을 분석하고, 내일 팩터 가중치·매수 문턱·경계 종목 감점을 자동 반영합니다.
+          </p>
         </section>
       )}
 
@@ -442,7 +666,13 @@ export function DailyReportDashboard({
 
           <div className="mb-3 space-y-1.5">
             <div className="flex justify-between text-[11px] text-slate-400">
-              <span>의사결정 가중치 (뉴스·수급·매크로 85% + 단기추세 15%)</span>
+              <span>
+                의사결정 가중치 (뉴스·수급·매크로{" "}
+                {Math.round(
+                  (strategy.news_weight + strategy.flow_weight + strategy.global_weight) * 100
+                )}
+                % + 단기추세 {Math.round(strategy.price_weight * 100)}%)
+              </span>
             </div>
             <div className="flex h-3 w-full overflow-hidden rounded-full bg-slate-800">
               <div

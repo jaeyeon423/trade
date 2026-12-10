@@ -601,5 +601,172 @@ describe("BacktestPanel", () => {
       target: { value: "2026-12-10" },
     });
     expect(onSelectDate).toHaveBeenCalledWith("2026-12-10");
+    expect(screen.getByText(/15:45 KST 장 마감 후 자동 채점 예정/)).toBeInTheDocument();
+  });
+
+  it("renders carried_over_lessons and latest_post_mortem scorecard when present", () => {
+    const reportWithPostMortem: PublishedReportSnapshot = {
+      available: true,
+      source: "vercel_blob",
+      experiment_id: "mock-30d",
+      published_at: "2026-12-11T00:00:00Z",
+      report_date: "2026-12-11",
+      day_number: 2,
+      total_days: 30,
+      start_date: "2026-12-10",
+      end_date: "2027-01-09",
+      last_session_type: "premarket",
+      report_phase: "premarket",
+      premarket_plan: {
+        date: "2026-12-11",
+        generated_at: "2026-12-10T23:30:00Z",
+        market_stance: "SELECTIVE_BUY",
+        stance_label: "경계 속 선별 매수",
+        headline_summary: "전일 복기 교훈을 반영한 2일차 전략",
+        key_macro_drivers: [],
+        buy_candidates: [],
+        watch_list: [],
+        avoid_or_sell_list: [],
+        execution_rules: [],
+        carried_over_lessons: ["셀트리온(068270) 1일 경계 감점(-0.06) 부여 — 익일 재진입 기준 강화"],
+        previous_review_grade: "2026-12-10 등급 B (적중률 68.8%)",
+      },
+      latest_post_mortem: {
+        date: "2026-12-10",
+        day_number: 1,
+        overall_grade: "B",
+        verdict_summary: "등급 B (방향 적중률 68.8% · 선별 스프레드 +1.40%p · 오판 1건 / 기회손실 1건)",
+        hit_rate_pct: 68.8,
+        buy_candidates_avg_return_pct: 1.1,
+        avoid_list_avg_return_pct: -0.3,
+        universe_avg_return_pct: 0.4,
+        selection_spread_pct: 1.4,
+        executed_buys_avg_return_pct: 1.1,
+        stock_reviews: [
+          {
+            symbol: "005380",
+            name: "현대차",
+            planned_category: "BUY_CANDIDATE",
+            executed_action: "ORDER_BUY",
+            planned_price: 282_000,
+            entry_price: 282_000,
+            close_price: 289_000,
+            intraday_return_pct: 2.48,
+            trade_return_pct: 2.48,
+            verdict: "HIT",
+            verdict_label: "예측 적중",
+            expected_composite: 0.23,
+            news_score: 0.2,
+            flow_score: 0.35,
+            global_score: 0.03,
+            price_score: 0.37,
+            mismatch_cause: "선별 매수 적중 — 종합 +0.23 신호 이후 +2.48% 마감",
+          },
+          {
+            symbol: "068270",
+            name: "셀트리온",
+            planned_category: "BUY_CANDIDATE",
+            executed_action: "ORDER_BUY",
+            planned_price: 219_500,
+            entry_price: 219_500,
+            close_price: 215_000,
+            intraday_return_pct: -2.05,
+            trade_return_pct: -2.05,
+            verdict: "MISS_LOSS",
+            verdict_label: "오판 (매수 후 하락)",
+            expected_composite: 0.25,
+            news_score: 0.11,
+            flow_score: 0.8,
+            global_score: -0.08,
+            price_score: 0.14,
+            mismatch_cause: "장중 수급 이탈 — 장전 수급(+0.80) 대비 마감 수급 약화",
+          },
+        ],
+        factor_diagnostics: [
+          {
+            factor: "news",
+            label: "종목 뉴스",
+            current_weight: 0.4,
+            next_weight: 0.42,
+            directional_hit_rate_pct: 75.0,
+            alignment_score: 0.14,
+            sample_count: 6,
+            diagnosis: "예측 방향 일치 → 비중 확대 (0.40→0.42)",
+          },
+        ],
+        root_causes: ["[셀트리온] 오판 (매수 후 하락): 장중 수급 이탈"],
+        tomorrow_reflections: ["팩터 가중치 자동 보정: 종목 뉴스 40%→42%"],
+        parameter_updates: { news_weight: { from: 0.4, to: 0.42 } },
+      },
+      account: {
+        account_label: "하이브리드 모의계좌",
+        total_equity: 100_000_000,
+        cash: 94_513_177,
+        invested_value: 5_486_000,
+        unrealized_pnl: 0,
+        daily_return_pct: 0,
+        cumulative_return_pct: 0,
+        benchmark_cum_return_pct: 0,
+        alpha_pct: 0,
+        mdd_pct: 0,
+        positions: [],
+      },
+      strategy: {
+        strategy: "news_catalyst",
+        strategy_label: "최신 뉴스·수급 주도형",
+        learning_window_days: 60,
+        news_buy_threshold: 0.22,
+        news_sell_threshold: -0.22,
+        news_weight: 0.42,
+        flow_weight: 0.23,
+        global_weight: 0.2,
+        price_weight: 0.15,
+        stop_loss_atr_mult: 2.0,
+        trailing_stop_atr_mult: 2.5,
+        target_volatility_pct: 15.0,
+        use_regime_filter: true,
+        use_global_intel: true,
+        use_investor_flow: true,
+      },
+      global_intel: {
+        fetched_at: "2026-12-11T00:00:00Z",
+        macro_indicators: [],
+        headlines: [],
+        macro_score: 0.1,
+        news_score: 0.1,
+        sector_scores: {},
+        combined_score: 0.1,
+        regime: "NEUTRAL",
+        buy_size_multiplier: 1.0,
+        tighten_stops: false,
+        risk_off_reasons: [],
+        degraded: false,
+      },
+      symbol_evaluations: [],
+      today_actions: [],
+      recent_orders: [],
+      daily_snapshots: [],
+      tuning_history: [],
+      available_dates: ["2026-12-11"],
+      report_markdown: "",
+    };
+
+    render(
+      <DailyReportDashboard
+        report={reportWithPostMortem}
+        loading={false}
+        selectedDate="2026-12-11"
+        onSelectDate={vi.fn()}
+        onRefresh={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("전일 복기 반영 교훈")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-10 등급 B (적중률 68.8%)")).toBeInTheDocument();
+    expect(screen.getByText("등급 B")).toBeInTheDocument();
+    expect(screen.getByText("+1.40%p")).toBeInTheDocument();
+    expect(screen.getAllByText(/장중 수급 이탈/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("40% → 42%")).toBeInTheDocument();
+    expect(screen.getByText(/팩터 가중치 자동 보정: 종목 뉴스 40%→42%/)).toBeInTheDocument();
   });
 });
