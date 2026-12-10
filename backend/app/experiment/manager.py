@@ -759,9 +759,31 @@ class MockExperimentManager:
 
             publish_result: dict[str, Any] | None = None
             if not dry_run:
-                state.trade_logs.extend(session_logs)
-                state.trade_logs = state.trade_logs[-500:]
+                significant_actions = {
+                    "ORDER_BUY",
+                    "ORDER_SELL",
+                    "STOP_LOSS",
+                    "TRAILING_STOP",
+                    "INTEL_RISK_EXIT",
+                    "BLOCKED",
+                    "CHASE_BLOCKED",
+                    "INTEL_BLOCKED",
+                    "REGIME_BLOCKED",
+                }
+                updated_symbols = {log.symbol for log in session_logs}
+                preserved_logs = [
+                    existing
+                    for existing in state.trade_logs
+                    if not (
+                        existing.date == today
+                        and existing.symbol in updated_symbols
+                        and existing.action not in significant_actions
+                    )
+                ]
+                preserved_logs.extend(session_logs)
+                state.trade_logs = preserved_logs[-500:]
                 self.save_state(state)
+                today_actions = [log for log in state.trade_logs if log.date == today]
                 pub_snap = self._compose_published_snapshot(
                     today=today,
                     session_type="trade",
@@ -772,7 +794,7 @@ class MockExperimentManager:
                     frames=frames_map,
                     flows=flows_map,
                     ref_prices=prices_map,
-                    today_actions=session_logs,
+                    today_actions=today_actions,
                 )
                 publish_result = await self.report_store.publish_snapshot(pub_snap)
 

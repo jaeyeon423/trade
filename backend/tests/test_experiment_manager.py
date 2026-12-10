@@ -505,3 +505,65 @@ async def test_intraday_chase_guard_blocks_marginal_spike(tmp_path: Path) -> Non
     assert res["status"] == "EXECUTED"
     assert res["actions"][0]["action"] == "CHASE_BLOCKED"
     assert "장중 급등 추격 방지" in res["actions"][0]["detail"]
+
+
+async def test_hourly_trade_passes_preserve_orders_without_stacking_passive_logs(
+    tmp_path: Path,
+) -> None:
+    from app.experiment.models import ExperimentConfig
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Trigger a breakout buy on 005930 and neutral hold on 035420
+    c_list = broker._candles["005930"]
+    base_close = c_list[-2].close
+    for i in range(-25, -1):
+        c_list[i] = c_list[i].model_copy(
+            update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+        )
+    breakout_px = round(c_list[-2].close * 1.05, 0)
+    c_list[-1] = Candle(
+        date=c_list[-1].date,
+        open=c_list[-2].close,
+        high=breakout_px * 1.01,
+        low=c_list[-2].close * 0.99,
+        close=breakout_px,
+        volume=2_000_000,
+    )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": breakout_px})
+
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store,
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-10",
+            end_date="2027-01-09",
+            symbols=["005930", "035420"],
+        )
+    )
+
+    morning_res = await mgr.run_trade_session(now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST))
+    assert morning_res["status"] == "EXECUTED"
+    assert any(
+        a["symbol"] == "005930" and a["action"] == "ORDER_BUY" for a in morning_res["actions"]
+    )
+
+    # Hourly follow-up passes at 10:20 and 11:20
+    await mgr.run_trade_session(now_kst=datetime(2026, 12, 10, 10, 20, tzinfo=KST))
+    await mgr.run_trade_session(now_kst=datetime(2026, 12, 10, 11, 20, tzinfo=KST))
+
+    state = mgr.load_state()
+    today_logs = [log for log in state.trade_logs if log.date == "2026-12-10"]
+    assert any(log.symbol == "005930" and log.action == "ORDER_BUY" for log in today_logs)
+    # Passive logs for 035420 should not stack 3 copies across 3 hourly runs
+    assert sum(1 for log in today_logs if log.symbol == "035420" and log.action == "HOLD") <= 1
+
+    snap = await store.load_snapshot("2026-12-10")
+    assert snap is not None
+    assert any(a.symbol == "005930" and a.action == "ORDER_BUY" for a in snap.today_actions)
