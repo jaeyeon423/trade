@@ -530,6 +530,58 @@ export interface PublishedReportSnapshot {
   tuning_history: TuningRecord[];
   available_dates: string[];
   report_markdown: string;
+  arena?: ArenaReportSummary | null;
+}
+
+export interface ArenaArmReport {
+  rank: number;
+  arm_id: string;
+  label: string;
+  description: string;
+  strategy: string;
+  strategy_label: string;
+  initial_capital: number;
+  total_equity: number;
+  cash: number;
+  invested_value: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  total_fees_paid: number;
+  daily_return_pct: number;
+  cumulative_return_pct: number;
+  alpha_pct: number;
+  mdd_pct: number;
+  open_positions_count: number;
+  trades_today: number;
+  total_trades: number;
+  post_mortem_grade: string;
+  hit_rate_pct?: number | null;
+  tuning_action: string;
+  eod_flatten: boolean;
+  auto_tune: boolean;
+  params_summary: string;
+  positions: Position[];
+  today_actions: TradeActionLog[];
+  daily_snapshots: DailySnapshot[];
+}
+
+export interface ArenaReportSummary {
+  arena_id: string;
+  total_initial_capital: number;
+  arm_count: number;
+  total_equity: number;
+  total_cash: number;
+  total_invested_value: number;
+  total_realized_pnl: number;
+  total_unrealized_pnl: number;
+  total_fees_paid: number;
+  combined_daily_return_pct: number;
+  combined_cumulative_return_pct: number;
+  benchmark_cum_return_pct: number;
+  combined_alpha_pct: number;
+  combined_mdd_pct: number;
+  leader_arm_id: string;
+  leaderboard: ArenaArmReport[];
 }
 
 export interface EmptyReportResponse {

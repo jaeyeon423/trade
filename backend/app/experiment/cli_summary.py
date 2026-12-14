@@ -8,6 +8,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from app.broker.hybrid_mock import HybridMockLedger
 from app.experiment.models import (
     PublishedReportSnapshot,
@@ -16,6 +18,7 @@ from app.experiment.models import (
 from app.models.schemas import AccountSummary, Position
 
 if TYPE_CHECKING:
+    from app.experiment.arena import ArenaExperimentManager
     from app.experiment.manager import MockExperimentManager
 
 KST = ZoneInfo("Asia/Seoul")
@@ -26,6 +29,7 @@ _TRADE_ACTIONS = {
     "STOP_LOSS",
     "TRAILING_STOP",
     "INTEL_RISK_EXIT",
+    "EOD_FLATTEN",
     "CHASE_BLOCKED",
     "BLOCKED",
 }
@@ -36,6 +40,8 @@ _ACTION_LABELS: dict[str, str] = {
     "STOP_LOSS": "ATR손절",
     "TRAILING_STOP": "트레일손절",
     "INTEL_RISK_EXIT": "리스크청산",
+    "EOD_FLATTEN": "당일청산",
+    "EOD_FLAT_SKIP": "마감생략",
     "CHASE_BLOCKED": "추격차단",
     "BLOCKED": "주문거부",
     "HOLD": "관망",
@@ -365,7 +371,13 @@ async def build_terminal_summary(
             lbl = _ACTION_LABELS.get(item.action, item.action)
             if item.action == "ORDER_BUY":
                 lbl_colored = st.krx(1.0, _pad_right(lbl, 8))
-            elif item.action in {"ORDER_SELL", "STOP_LOSS", "TRAILING_STOP", "INTEL_RISK_EXIT"}:
+            elif item.action in {
+                "ORDER_SELL",
+                "STOP_LOSS",
+                "TRAILING_STOP",
+                "INTEL_RISK_EXIT",
+                "EOD_FLATTEN",
+            }:
                 lbl_colored = st.krx(-1.0, _pad_right(lbl, 8))
             elif item.action == "BLOCKED":
                 lbl_colored = st.yellow(_pad_right(lbl, 8))
@@ -403,4 +415,273 @@ async def build_terminal_summary(
             "(15:45 KST 자동 채점 후 내일 투자 반영)."
         )
     lines.append(sep)
+    return "\n".join(lines)
+
+
+async def build_arena_terminal_summary(
+    arena_mgr: ArenaExperimentManager,
+    *,
+    arm_id: str | None = None,
+    live: bool = False,
+    show_all_logs: bool = False,
+    limit: int = 10,
+    color: bool = True,
+) -> str:
+    """Build an aligned Korean terminal summary for the 5-arm 500M arena or one arm."""
+    from app.experiment.manager import assert_mock_only
+
+    assert_mock_only(arena_mgr.settings)
+    st = _Styler(color)
+    now = datetime.now(tz=KST)
+    today = now.date().isoformat()
+
+    if not arena_mgr.arena_config_path.exists():
+        return (
+            f"{st.bold('[5전략 아레나 현황]')} 아직 아레나가 초기화되지 않았습니다.\n"
+            f"경로: {arena_mgr.base_dir}\n"
+            "먼저 `run_experiment.py arena-init --capital 500000000`을 실행해 주세요."
+        )
+
+    arena_cfg = arena_mgr.load_arena_config()
+    if arm_id is not None:
+        targets = arena_mgr._resolve_target_arms(arena_cfg, arm_id)
+        arm_def = targets[0]
+        shared_client = None
+        should_close = False
+        try:
+            if live:
+                shared_client, should_close = arena_mgr._open_shared_market_data()
+            arm_mgr = arena_mgr._arm_manager(arm_def, shared_market_data=shared_client)
+            body = await build_terminal_summary(
+                arm_mgr,
+                live=live,
+                show_all_logs=show_all_logs,
+                limit=limit,
+                color=color,
+            )
+            banner = (
+                f"{st.bold(st.cyan(f'[아레나 전략 상세: {arm_def.label} ({arm_def.arm_id})]'))}  "
+                f"{arm_def.description}"
+            )
+            return f"{banner}\n{body}"
+        finally:
+            if should_close and shared_client is not None:
+                await shared_client.aclose()
+
+    arena_state = arena_mgr.load_arena_state()
+    shared_client = None
+    should_close = False
+    try:
+        frames: dict[str, pd.DataFrame] = {}
+        ref_prices: dict[str, float] = {}
+        if live:
+            shared_client, should_close = arena_mgr._open_shared_market_data()
+            frames, _, ref_prices = await arena_mgr._collect_shared_market_context(
+                arena_cfg, shared_client
+            )
+        summary, _, _, arm_states = await arena_mgr._collect_arena_summary(
+            arena_cfg,
+            arena_state,
+            today=today,
+            ref_prices=ref_prices,
+            frames=frames,
+            shared_client=shared_client,
+            live=live,
+        )
+    finally:
+        if should_close and shared_client is not None:
+            await shared_client.aclose()
+
+    day_num = arena_mgr._day_number(arena_cfg, today)
+    quote_mode = "실시간 시세 반영" if live else "최근 저장 기준 (--live 로 실시간 조회)"
+    base_eq = summary.total_initial_capital
+    cum_pnl = summary.total_equity - base_eq
+    cash_pct = (
+        (summary.total_cash / summary.total_equity * 100.0)
+        if summary.total_equity > 0
+        else 100.0
+    )
+
+    cum_ret_str = f"{summary.combined_cumulative_return_pct:+.2f}%"
+    day_ret_str = f"{summary.combined_daily_return_pct:+.2f}%"
+    alpha_ret_str = f"{summary.combined_alpha_pct:+.2f}%p"
+
+    sep = st.dim("=" * 86)
+    sub_sep = st.dim("-" * 86)
+    lines: list[str] = [
+        sep,
+        (
+            f"{st.bold(st.cyan(f'[{arena_cfg.arena_id}] 5전략 아레나 통합 현황'))} "
+            f"({base_eq / 100_000_000:.0f}억 원 · 1억×{summary.arm_count})  "
+            f"{st.bold(f'Day {day_num}/30')}  ({now.strftime('%Y-%m-%d %H:%M:%S KST')})"
+        ),
+        f"계좌: 하이브리드 모의원장 5계좌 (키움 실시간 시세·로컬 체결) | 시세: {quote_mode}",
+        sep,
+        st.bold("1. 5억 원 통합 계좌 · 수익률 요약"),
+        (
+            f"  총 평가자산 : {st.bold(f'{summary.total_equity:>14,.0f}원')}   "
+            f"(주식 {summary.total_invested_value:,.0f}원 · "
+            f"예수금 {summary.total_cash:,.0f}원 [{cash_pct:.1f}%])"
+        ),
+        (
+            f"  누적 손익   : {st.krx(cum_pnl, f'{cum_pnl:>+14,.0f}원')}   "
+            f"({st.krx(summary.combined_cumulative_return_pct, cum_ret_str)} "
+            f"· 시작자산 {base_eq:,.0f}원)"
+        ),
+        (
+            f"  미실현/실현 : 평가손익 "
+            f"{st.krx(summary.total_unrealized_pnl, f'{summary.total_unrealized_pnl:+,.0f}원')} | "
+            f"실현손익 "
+            f"{st.krx(summary.total_realized_pnl, f'{summary.total_realized_pnl:+,.0f}원')} | "
+            f"누적 수수료/세금 {summary.total_fees_paid:,.0f}원"
+        ),
+        (
+            f"  리포트 지표 : 일간 "
+            f"{st.krx(summary.combined_daily_return_pct, day_ret_str)} | "
+            f"B&H 대비 Alpha "
+            f"{st.krx(summary.combined_alpha_pct, alpha_ret_str)} | "
+            f"MDD -{summary.combined_mdd_pct:.2f}%"
+        ),
+        sub_sep,
+        st.bold("2. 5전략 아레나 리더보드"),
+    ]
+
+    lb_header = (
+        "  "
+        + _pad_right("순위", 4)
+        + " "
+        + _pad_right("전략", 18)
+        + " "
+        + _pad_left("평가자산", 14)
+        + " "
+        + _pad_left("누적", 8)
+        + " "
+        + _pad_left("일간", 8)
+        + " "
+        + _pad_left("Alpha", 9)
+        + " "
+        + _pad_left("현금%", 7)
+        + " "
+        + _pad_left("보유", 5)
+        + " "
+        + _pad_left("등급", 4)
+    )
+    lines.append(st.dim(lb_header))
+    for arm in summary.leaderboard:
+        arm_cash_pct = (arm.cash / arm.total_equity * 100.0) if arm.total_equity > 0 else 100.0
+        grade_str = arm.post_mortem_grade or "-"
+        alpha_str = f"{arm.alpha_pct:+.2f}%p"
+        cum_str = f"{arm.cumulative_return_pct:+.2f}%"
+        day_str = f"{arm.daily_return_pct:+.2f}%"
+        row = (
+            "  "
+            + _pad_right(f"#{arm.rank}", 4)
+            + " "
+            + _pad_right(arm.label, 18)
+            + " "
+            + _pad_left(f"{arm.total_equity:,.0f}원", 14)
+            + " "
+            + _pad_left(st.krx(arm.cumulative_return_pct, cum_str), 8)
+            + " "
+            + _pad_left(st.krx(arm.daily_return_pct, day_str), 8)
+            + " "
+            + _pad_left(st.krx(arm.alpha_pct, alpha_str), 9)
+            + " "
+            + _pad_left(f"{arm_cash_pct:.1f}%", 7)
+            + " "
+            + _pad_left(f"{arm.open_positions_count}개", 5)
+            + " "
+            + _pad_left(grade_str, 4)
+        )
+        lines.append(row)
+
+    lines.extend([sub_sep, st.bold("3. 전략별 보유 종목 현황")])
+    any_pos = any(arm.positions for arm in summary.leaderboard)
+    if not any_pos:
+        lines.append("  전 전략 예수금 100% 대기 중 (보유 종목 없음).")
+    else:
+        pos_header = (
+            "  "
+            + _pad_right("전략", 16)
+            + " "
+            + _pad_right("종목", 16)
+            + " "
+            + _pad_left("수량", 6)
+            + " "
+            + _pad_left("매수단가", 11)
+            + " "
+            + _pad_left("현재가", 11)
+            + " "
+            + _pad_left("평가손익 (수익률)", 19)
+        )
+        lines.append(st.dim(pos_header))
+        for arm in summary.leaderboard:
+            for pos in arm.positions:
+                pnl_str = f"{pos.unrealized_pnl:+,.0f}원 ({pos.return_pct:+.2f}%)"
+                lines.append(
+                    "  "
+                    + _pad_right(arm.label, 16)
+                    + " "
+                    + _pad_right(f"{pos.name}({pos.symbol})", 16)
+                    + " "
+                    + _pad_left(f"{pos.quantity}주", 6)
+                    + " "
+                    + _pad_left(f"{pos.avg_price:,.0f}원", 11)
+                    + " "
+                    + _pad_left(f"{pos.current_price:,.0f}원", 11)
+                    + " "
+                    + _pad_left(st.krx(pos.unrealized_pnl, pnl_str), 19)
+                )
+
+    lines.extend([sub_sep, st.bold(f"4. 최근 매수/매도 체결 내역 (최대 {limit}건)")])
+    label_map = {a.arm_id: a.label for a in arena_cfg.arms}
+    tagged_entries: list[tuple[str, TradeActionLog]] = []
+    for a_id, arm_st in arm_states.items():
+        arm_lbl = label_map.get(a_id, a_id)
+        for log in arm_st.trade_logs:
+            if not show_all_logs and log.action not in _TRADE_ACTIONS:
+                continue
+            tagged_entries.append((arm_lbl, log))
+    tagged_entries.sort(key=lambda pair: pair[1].timestamp, reverse=True)
+    tagged_entries = tagged_entries[:limit]
+
+    if not tagged_entries:
+        lines.append("  기록된 매수/매도 체결 내역이 없습니다 (`--all`로 관망 로그 포함 확인).")
+    else:
+        for arm_lbl, item in tagged_entries:
+            ts = _format_kst_time(item.timestamp)
+            lbl = _ACTION_LABELS.get(item.action, item.action)
+            if item.action == "ORDER_BUY":
+                lbl_colored = st.krx(1.0, _pad_right(lbl, 8))
+            elif item.action in {
+                "ORDER_SELL",
+                "STOP_LOSS",
+                "TRAILING_STOP",
+                "INTEL_RISK_EXIT",
+                "EOD_FLATTEN",
+            }:
+                lbl_colored = st.krx(-1.0, _pad_right(lbl, 8))
+            elif item.action == "BLOCKED":
+                lbl_colored = st.yellow(_pad_right(lbl, 8))
+            else:
+                lbl_colored = st.dim(_pad_right(lbl, 8))
+            arm_col = _pad_right(f"[{arm_lbl}]", 18)
+            sym_col = _pad_right(f"{item.symbol_name}({item.symbol})", 17)
+            qty_txt = (
+                f"{item.quantity}주 @ {item.price:,.0f}원"
+                if item.quantity > 0
+                else f"기준가 {item.price:,.0f}원"
+            )
+            lines.append(
+                f"  {st.dim(ts)}  {arm_col}  {lbl_colored}  {sym_col}  {qty_txt}"
+            )
+
+    arm_ids_txt = "|".join(a.arm_id for a in arena_cfg.arms)
+    lines.extend(
+        [
+            sub_sep,
+            f"개별 전략 상세 조회: ./trade-status --arm <{arm_ids_txt}>",
+            sep,
+        ]
+    )
     return "\n".join(lines)

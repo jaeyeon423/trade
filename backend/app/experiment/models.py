@@ -60,6 +60,8 @@ class ExperimentConfig(BaseModel):
     caution_size_multiplier: float = Field(default=0.5, ge=0.25, le=1.0)
     allow_scale_in: bool = False
     max_intraday_chase_pct: float = Field(default=2.0, ge=0.5, le=10.0)
+    eod_flatten: bool = False
+    eod_flatten_hhmm: str = Field(default="15:05", pattern=r"^\d{2}:\d{2}$")
 
 
 class DailySnapshot(BaseModel):
@@ -277,3 +279,83 @@ class PublishedReportSnapshot(BaseModel):
     tuning_history: list[TuningRecord] = Field(default_factory=list)
     available_dates: list[str] = Field(default_factory=list)
     report_markdown: str = ""
+    arena: ArenaReportSummary | None = None
+
+
+class ArenaArmDefinition(BaseModel):
+    arm_id: str = Field(pattern=r"^[a-z0-9_-]+$")
+    label: str
+    description: str = ""
+    initial_capital: float = Field(default=100_000_000.0, gt=0.0)
+    is_primary: bool = False
+
+
+class ArenaConfig(BaseModel):
+    arena_id: str = "mock-30d"
+    start_date: str
+    end_date: str
+    total_seed_capital: float = Field(default=500_000_000.0, gt=0.0)
+    execution_mode: Literal["kiwoom_mock", "hybrid_local"] = "hybrid_local"
+    symbols: list[str] = Field(default_factory=lambda: [code for code, _ in KOSPI8_SYMBOLS])
+    arms: list[ArenaArmDefinition]
+
+
+class ArenaState(BaseModel):
+    initial_equity: float = 0.0
+    peak_equity: float = 0.0
+    benchmark_base_prices: dict[str, float] = Field(default_factory=dict)
+    daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
+
+
+class ArenaArmReport(BaseModel):
+    rank: int
+    arm_id: str
+    label: str
+    description: str = ""
+    strategy: str
+    strategy_label: str
+    initial_capital: float
+    total_equity: float
+    cash: float
+    invested_value: float
+    realized_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
+    total_fees_paid: float = 0.0
+    daily_return_pct: float = 0.0
+    cumulative_return_pct: float = 0.0
+    alpha_pct: float = 0.0
+    mdd_pct: float = 0.0
+    open_positions_count: int = 0
+    trades_today: int = 0
+    total_trades: int = 0
+    post_mortem_grade: str = ""
+    hit_rate_pct: float | None = None
+    tuning_action: str = ""
+    eod_flatten: bool = False
+    auto_tune: bool = False
+    params_summary: str = ""
+    positions: list[Position] = Field(default_factory=list)
+    today_actions: list[TradeActionLog] = Field(default_factory=list)
+    daily_snapshots: list[DailySnapshot] = Field(default_factory=list)
+
+
+class ArenaReportSummary(BaseModel):
+    arena_id: str = "mock-30d"
+    total_initial_capital: float = 500_000_000.0
+    arm_count: int = 5
+    total_equity: float = 0.0
+    total_cash: float = 0.0
+    total_invested_value: float = 0.0
+    total_realized_pnl: float = 0.0
+    total_unrealized_pnl: float = 0.0
+    total_fees_paid: float = 0.0
+    combined_daily_return_pct: float = 0.0
+    combined_cumulative_return_pct: float = 0.0
+    benchmark_cum_return_pct: float = 0.0
+    combined_alpha_pct: float = 0.0
+    combined_mdd_pct: float = 0.0
+    leader_arm_id: str = ""
+    leaderboard: list[ArenaArmReport] = Field(default_factory=list)
+
+
+PublishedReportSnapshot.model_rebuild()

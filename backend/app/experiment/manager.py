@@ -76,6 +76,12 @@ def is_krx_regular_hours(now_kst: datetime) -> bool:
     return now_kst.weekday() < 5 and (9, 0) <= (now_kst.hour, now_kst.minute) <= (15, 25)
 
 
+def _is_eod_flatten_window(now_kst: datetime, hhmm: str) -> bool:
+    """Return True when KST clock reaches or passes the configured EOD flatten time."""
+    hh_str, mm_str = hhmm.split(":", 1)
+    return (now_kst.hour, now_kst.minute) >= (int(hh_str), int(mm_str))
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
@@ -270,6 +276,8 @@ class MockExperimentManager:
         dry_run: bool = False,
         force_hours: bool = False,
         now_kst: datetime | None = None,
+        shared_intel: GlobalIntelSnapshot | None = None,
+        publish: bool = True,
     ) -> dict[str, Any]:
         """Execute one morning/intraday trading pass with ATR stops & risk validation."""
         assert_mock_only(self.settings)
@@ -300,11 +308,12 @@ class MockExperimentManager:
         session_logs: list[TradeActionLog] = []
 
         try:
-            intel = (
-                await self.intel_service.get_snapshot()
-                if config.use_global_intel
-                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
-            )
+            if shared_intel is not None:
+                intel = shared_intel
+            elif config.use_global_intel:
+                intel = await self.intel_service.get_snapshot()
+            else:
+                intel = GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
             account = await broker.get_account_summary()
             if state.initial_equity <= 0 and account.total_equity > 0:
                 state.initial_equity = account.total_equity
@@ -364,6 +373,65 @@ class MockExperimentManager:
                 stop_mult = decision.stop_multiplier if decision else 1.0
                 eff_sl_mult = config.stop_loss_atr_mult * stop_mult
                 eff_ts_mult = config.trailing_stop_atr_mult * stop_mult
+
+                # 0) Optional intraday-flat EOD liquidation & new-buy cutoff
+                if config.eod_flatten and _is_eod_flatten_window(now, config.eod_flatten_hhmm):
+                    if held is not None and held.quantity > 0:
+                        flat_key = f"{today}:{symbol}:EOD_FLATTEN"
+                        if flat_key in state.executed_order_keys:
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    "SKIP_IDEMPOTENT",
+                                    detail=f"Already executed {flat_key}",
+                                )
+                            )
+                            continue
+                        if dry_run:
+                            session_logs.append(
+                                self._log_action(
+                                    today,
+                                    symbol,
+                                    "DRY_RUN_EOD_FLATTEN",
+                                    quantity=held.quantity,
+                                    price=ref_price,
+                                    detail=(
+                                        f"당일청산({config.eod_flatten_hhmm} KST~) "
+                                        f"전량 청산 시뮬레이션"
+                                    ),
+                                )
+                            )
+                            continue
+                        account, log_entry = await self._execute_order(
+                            broker=broker,
+                            risk=risk,
+                            account=account,
+                            today=today,
+                            symbol=symbol,
+                            side=OrderSide.SELL,
+                            quantity=held.quantity,
+                            ref_price=ref_price,
+                            action_label="EOD_FLATTEN",
+                            idempotency_key=flat_key,
+                            state=state,
+                        )
+                        state.position_peaks.pop(symbol, None)
+                        session_logs.append(log_entry)
+                        continue
+                    session_logs.append(
+                        self._log_action(
+                            today,
+                            symbol,
+                            "EOD_FLAT_SKIP",
+                            price=ref_price,
+                            detail=(
+                                f"당일청산 전략: 장 마감 전({config.eod_flatten_hhmm} KST~) "
+                                f"신규 매수 생략"
+                            ),
+                        )
+                    )
+                    continue
 
                 # 1) Protective ATR Stop-Loss / Trailing Stop & Risk-Off defensive exit
                 if held is None or held.quantity <= 0:
@@ -765,6 +833,7 @@ class MockExperimentManager:
                     "STOP_LOSS",
                     "TRAILING_STOP",
                     "INTEL_RISK_EXIT",
+                    "EOD_FLATTEN",
                     "BLOCKED",
                     "CHASE_BLOCKED",
                     "INTEL_BLOCKED",
@@ -784,19 +853,20 @@ class MockExperimentManager:
                 state.trade_logs = preserved_logs[-500:]
                 self.save_state(state)
                 today_actions = [log for log in state.trade_logs if log.date == today]
-                pub_snap = self._compose_published_snapshot(
-                    today=today,
-                    session_type="trade",
-                    config=config,
-                    state=state,
-                    account=account,
-                    intel=intel,
-                    frames=frames_map,
-                    flows=flows_map,
-                    ref_prices=prices_map,
-                    today_actions=today_actions,
-                )
-                publish_result = await self.report_store.publish_snapshot(pub_snap)
+                if publish:
+                    pub_snap = self._compose_published_snapshot(
+                        today=today,
+                        session_type="trade",
+                        config=config,
+                        state=state,
+                        account=account,
+                        intel=intel,
+                        frames=frames_map,
+                        flows=flows_map,
+                        ref_prices=prices_map,
+                        today_actions=today_actions,
+                    )
+                    publish_result = await self.report_store.publish_snapshot(pub_snap)
 
             return {
                 "status": "DRY_RUN" if dry_run else "EXECUTED",
@@ -1273,6 +1343,8 @@ class MockExperimentManager:
         self,
         *,
         now_kst: datetime | None = None,
+        shared_intel: GlobalIntelSnapshot | None = None,
+        publish: bool = True,
     ) -> dict[str, Any]:
         """Evaluate EOD PnL, verify 8 stocks via Walk-Forward, tune safely, and write report."""
         assert_mock_only(self.settings)
@@ -1284,11 +1356,12 @@ class MockExperimentManager:
         engine = BacktestEngine()
 
         try:
-            intel = (
-                await self.intel_service.get_snapshot()
-                if config.use_global_intel
-                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
-            )
+            if shared_intel is not None:
+                intel = shared_intel
+            elif config.use_global_intel:
+                intel = await self.intel_service.get_snapshot()
+            else:
+                intel = GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
             account = await broker.get_account_summary()
             if state.initial_equity <= 0 and account.total_equity > 0:
                 state.initial_equity = account.total_equity
@@ -1347,58 +1420,78 @@ class MockExperimentManager:
                 else 0.0
             )
 
-            # Aggregate recent-window 4-strategy reference across KOSPI 8 universe
-            recent_frames: dict[str, pd.DataFrame] = {}
-            wf_frames: dict[str, pd.DataFrame] = {}
-            wf_len = max(95, config.learning_window_days + 35)
-            for sym, df in frames.items():
-                recent_frames[sym] = df.tail(config.learning_window_days).reset_index(drop=True)
-                wf_frames[sym] = df.tail(wf_len).reset_index(drop=True)
-
-            strat_buckets: dict[StrategyName, list[Any]] = defaultdict(list)
-            for sym, recent_df in recent_frames.items():
-                if len(recent_df) < 60:
-                    continue
-                cmp_res = engine.compare_strategies(
-                    recent_df,
-                    StrategyCompareRequest(
-                        symbol=sym,
-                        days=len(recent_df),
-                        use_regime_filter=config.use_regime_filter,
-                        stop_loss_atr_mult=config.stop_loss_atr_mult,
-                        trailing_stop_atr_mult=config.trailing_stop_atr_mult,
-                        target_volatility_pct=config.target_volatility_pct,
-                    ),
-                )
-                for entry in cmp_res.entries:
-                    strat_buckets[entry.strategy].append(entry)
-
-            ranked_strategies: list[dict[str, Any]] = []
-            for strat, entries in strat_buckets.items():
-                n = len(entries)
-                ranked_strategies.append(
-                    {
-                        "strategy": strat.value,
-                        "label": STRATEGY_LABELS[strat],
-                        "avg_return_pct": round(sum(e.total_return_pct for e in entries) / n, 2),
-                        "avg_excess_pct": round(sum(e.excess_return_pct for e in entries) / n, 2),
-                        "avg_mdd_pct": round(sum(e.max_drawdown_pct for e in entries) / n, 2),
-                        "avg_sharpe": round(sum(e.sharpe_ratio for e in entries) / n, 2),
-                        "avg_score": round(sum(e.score for e in entries) / n, 3),
-                    }
-                )
-            ranked_strategies.sort(key=lambda r: r["avg_score"], reverse=True)
-
-            cur_wf, cur_params = self._aggregate_universe_wf(
-                engine, wf_frames, config, config.strategy
-            )
-            if ranked_strategies and ranked_strategies[0]["strategy"] != config.strategy.value:
-                top_strat = StrategyName(str(ranked_strategies[0]["strategy"]))
-                top_wf, top_params = self._aggregate_universe_wf(
-                    engine, wf_frames, config, top_strat
-                )
+            if not config.auto_tune and not publish:
+                ranked_strategies: list[dict[str, Any]] = []
+                cur_wf: dict[str, Any] = {
+                    "strategy": config.strategy.value,
+                    "avg_is_sharpe": 0.0,
+                    "avg_oos_sharpe": 0.0,
+                    "overfit_risk": "N/A",
+                }
+                cur_params: dict[str, float | int | bool] = {}
+                top_wf: dict[str, Any] = dict(cur_wf)
+                top_params: dict[str, float | int | bool] = {}
             else:
-                top_wf, top_params = cur_wf, cur_params
+                # Aggregate recent-window 4-strategy reference across KOSPI 8 universe
+                recent_frames: dict[str, pd.DataFrame] = {}
+                wf_frames: dict[str, pd.DataFrame] = {}
+                wf_len = max(95, config.learning_window_days + 35)
+                for sym, df in frames.items():
+                    recent_frames[sym] = df.tail(config.learning_window_days).reset_index(
+                        drop=True
+                    )
+                    wf_frames[sym] = df.tail(wf_len).reset_index(drop=True)
+
+                strat_buckets: dict[StrategyName, list[Any]] = defaultdict(list)
+                for sym, recent_df in recent_frames.items():
+                    if len(recent_df) < 60:
+                        continue
+                    cmp_res = engine.compare_strategies(
+                        recent_df,
+                        StrategyCompareRequest(
+                            symbol=sym,
+                            days=len(recent_df),
+                            use_regime_filter=config.use_regime_filter,
+                            stop_loss_atr_mult=config.stop_loss_atr_mult,
+                            trailing_stop_atr_mult=config.trailing_stop_atr_mult,
+                            target_volatility_pct=config.target_volatility_pct,
+                        ),
+                    )
+                    for entry in cmp_res.entries:
+                        strat_buckets[entry.strategy].append(entry)
+
+                ranked_strategies = []
+                for strat, entries in strat_buckets.items():
+                    n = len(entries)
+                    ranked_strategies.append(
+                        {
+                            "strategy": strat.value,
+                            "label": STRATEGY_LABELS[strat],
+                            "avg_return_pct": round(
+                                sum(e.total_return_pct for e in entries) / n, 2
+                            ),
+                            "avg_excess_pct": round(
+                                sum(e.excess_return_pct for e in entries) / n, 2
+                            ),
+                            "avg_mdd_pct": round(
+                                sum(e.max_drawdown_pct for e in entries) / n, 2
+                            ),
+                            "avg_sharpe": round(sum(e.sharpe_ratio for e in entries) / n, 2),
+                            "avg_score": round(sum(e.score for e in entries) / n, 3),
+                        }
+                    )
+                ranked_strategies.sort(key=lambda r: r["avg_score"], reverse=True)
+
+                cur_wf, cur_params = self._aggregate_universe_wf(
+                    engine, wf_frames, config, config.strategy
+                )
+                if ranked_strategies and ranked_strategies[0]["strategy"] != config.strategy.value:
+                    top_strat = StrategyName(str(ranked_strategies[0]["strategy"]))
+                    top_wf, top_params = self._aggregate_universe_wf(
+                        engine, wf_frames, config, top_strat
+                    )
+                else:
+                    top_wf, top_params = cur_wf, cur_params
 
             today_actions = [log for log in state.trade_logs if log.date == today]
             premarket_plan_for_today = (
@@ -1451,7 +1544,14 @@ class MockExperimentManager:
                 for log in state.trade_logs
                 if log.date == today
                 and log.action
-                in {"ORDER_BUY", "ORDER_SELL", "STOP_LOSS", "TRAILING_STOP", "INTEL_RISK_EXIT"}
+                in {
+                    "ORDER_BUY",
+                    "ORDER_SELL",
+                    "STOP_LOSS",
+                    "TRAILING_STOP",
+                    "INTEL_RISK_EXIT",
+                    "EOD_FLATTEN",
+                }
             )
             snapshot = DailySnapshot(
                 date=today,
@@ -1505,22 +1605,24 @@ class MockExperimentManager:
             _atomic_write_text(report_path, report_md)
             self._upsert_changelog(snapshot, tuning)
 
-            pub_snap = self._compose_published_snapshot(
-                today=today,
-                session_type="review",
-                config=config,
-                state=state,
-                account=account,
-                intel=intel,
-                frames=frames,
-                flows=flows,
-                ref_prices=ref_prices,
-                today_actions=today_actions,
-                snapshot=snapshot,
-                report_markdown=report_md,
-                post_mortem=post_mortem,
-            )
-            publish_res = await self.report_store.publish_snapshot(pub_snap)
+            publish_res: dict[str, Any] | None = None
+            if publish:
+                pub_snap = self._compose_published_snapshot(
+                    today=today,
+                    session_type="review",
+                    config=config,
+                    state=state,
+                    account=account,
+                    intel=intel,
+                    frames=frames,
+                    flows=flows,
+                    ref_prices=ref_prices,
+                    today_actions=today_actions,
+                    snapshot=snapshot,
+                    report_markdown=report_md,
+                    post_mortem=post_mortem,
+                )
+                publish_res = await self.report_store.publish_snapshot(pub_snap)
 
             return {
                 "status": "REVIEWED",
@@ -1871,6 +1973,13 @@ class MockExperimentManager:
                         df, intel, sym, flow=flow, score_penalty=penalty
                     )
                 )
+                if config.strategy != StrategyName.NEWS_CATALYST:
+                    bt_req = _to_backtest_request(config, symbol=sym, days=len(df))
+                    strat_signals = create_strategy(bt_req).generate_signals(df)
+                    signal = int(strat_signals.iloc[-1])
+                    composite_score = round(0.5 * float(signal), 2)
+                    strat_label = STRATEGY_LABELS.get(config.strategy, config.strategy.value)
+                    eval_detail = f"{strat_label} 신호 {signal:+d} ({eval_detail})"
 
             logged = action_by_symbol.get(sym)
             if logged is not None:
@@ -2005,6 +2114,7 @@ class MockExperimentManager:
             "STOP_LOSS",
             "TRAILING_STOP",
             "INTEL_RISK_EXIT",
+            "EOD_FLATTEN",
             "INTEL_BLOCKED",
             "REGIME_BLOCKED",
             "CHASE_BLOCKED",
@@ -2384,7 +2494,11 @@ class MockExperimentManager:
         return "\n".join(lines) + "\n"
 
     async def run_premarket_briefing(
-        self, *, now_kst: datetime | None = None
+        self,
+        *,
+        now_kst: datetime | None = None,
+        shared_intel: GlobalIntelSnapshot | None = None,
+        publish: bool = True,
     ) -> dict[str, Any]:
         """Generate morning pre-market strategy MD (1st daily update) & publish to Blob."""
         assert_mock_only(self.settings)
@@ -2395,11 +2509,12 @@ class MockExperimentManager:
         broker, should_close = self._create_broker(config)
 
         try:
-            intel = (
-                await self.intel_service.get_snapshot(force_refresh=True)
-                if config.use_global_intel
-                else GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
-            )
+            if shared_intel is not None:
+                intel = shared_intel
+            elif config.use_global_intel:
+                intel = await self.intel_service.get_snapshot(force_refresh=True)
+            else:
+                intel = GlobalIntelSnapshot(fetched_at=datetime.now(tz=UTC).isoformat())
             account = await broker.get_account_summary()
             if state.initial_equity <= 0 and account.total_equity > 0:
                 state.initial_equity = account.total_equity
@@ -2467,21 +2582,23 @@ class MockExperimentManager:
             _atomic_write_text(premarket_path, premarket_md)
             _atomic_write_text(daily_path, premarket_md)
 
-            pub_snap = self._compose_published_snapshot(
-                today=today,
-                session_type="premarket",
-                config=config,
-                state=state,
-                account=account,
-                intel=intel,
-                frames=frames,
-                flows=flows,
-                ref_prices=ref_prices,
-                today_actions=today_actions,
-                report_markdown=premarket_md,
-                premarket_plan=plan,
-            )
-            publish_res = await self.report_store.publish_snapshot(pub_snap)
+            publish_res: dict[str, Any] | None = None
+            if publish:
+                pub_snap = self._compose_published_snapshot(
+                    today=today,
+                    session_type="premarket",
+                    config=config,
+                    state=state,
+                    account=account,
+                    intel=intel,
+                    frames=frames,
+                    flows=flows,
+                    ref_prices=ref_prices,
+                    today_actions=today_actions,
+                    report_markdown=premarket_md,
+                    premarket_plan=plan,
+                )
+                publish_res = await self.report_store.publish_snapshot(pub_snap)
             return {
                 "status": "PREMARKET_BRIEFED",
                 "date": today,
@@ -2586,6 +2703,15 @@ class MockExperimentManager:
 
     def get_status(self) -> dict[str, Any]:
         """Return read-only experiment status without mutating disk."""
+        if (self.base_dir / "arena.json").exists():
+            from app.experiment.arena import ArenaExperimentManager
+
+            return ArenaExperimentManager(
+                settings=self.settings,
+                base_dir=self.base_dir,
+                intel_service=self.intel_service,
+                report_store=self.report_store,
+            ).get_status()
         if not self.config_path.exists():
             return {
                 "initialized": False,

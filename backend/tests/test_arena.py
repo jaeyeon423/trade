@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app.broker.paper_broker import PaperBroker
+from app.config import LiveTradingDisabledError, Settings
+from app.experiment.arena import ArenaExperimentManager, SharedMarketDataClient
+from app.experiment.cli_summary import build_arena_terminal_summary
+from app.experiment.manager import MockExperimentManager
+from app.experiment.models import ExperimentConfig, PublishedReportSnapshot
+from app.experiment.report_store import ReportBlobStore
+from app.market_intel.service import GlobalMarketIntelService
+from app.models.schemas import Candle
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _mock_settings() -> Settings:
+    return Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        blob_read_write_token="",
+        blob_store_id="",
+        initial_paper_cash=100_000_000.0,
+        max_single_order_krw=35_000_000.0,
+        max_daily_loss_pct=3.0,
+        max_position_weight_pct=40.0,
+    )
+
+
+def _seed_bullish_samsung(broker: PaperBroker) -> None:
+    c_list = broker._candles["005930"]
+    base_close = c_list[-2].close
+    for i in range(-25, -1):
+        c_list[i] = c_list[i].model_copy(
+            update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+        )
+    breakout_px = round(c_list[-2].close * 1.06, 0)
+    c_list[-1] = Candle(
+        date=c_list[-1].date,
+        open=c_list[-2].close,
+        high=breakout_px * 1.01,
+        low=c_list[-2].close * 0.99,
+        close=breakout_px,
+        volume=2_500_000,
+    )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": breakout_px})
+
+
+async def test_arena_init_500m_backup_and_safety_locks(tmp_path: Path) -> None:
+    # Live safety locks must block all arena operations
+    live_settings = Settings(kiwoom_env="live", live_trading_enabled=False)
+    live_mgr = ArenaExperimentManager(live_settings, base_dir=tmp_path)
+    with pytest.raises(LiveTradingDisabledError):
+        live_mgr.init_arena(500_000_000.0)
+    with pytest.raises(LiveTradingDisabledError):
+        await live_mgr.run_premarket_briefing()
+    with pytest.raises(LiveTradingDisabledError):
+        await live_mgr.run_trade_session()
+    with pytest.raises(LiveTradingDisabledError):
+        await live_mgr.run_review_and_improve()
+    with pytest.raises(LiveTradingDisabledError):
+        await live_mgr.publish_latest_snapshot()
+
+    # Seed legacy single-arm files and old daily report
+    settings = _mock_settings()
+    legacy_mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        intel_service=GlobalMarketIntelService(enabled=False),
+    )
+    legacy_mgr.save_config(
+        ExperimentConfig(start_date="2026-12-10", end_date="2027-01-09")
+    )
+    (tmp_path / "reports").mkdir(parents=True, exist_ok=True)
+    old_report = tmp_path / "reports" / "2026-12-10.md"
+    old_report.write_text("# Old Single Arm Report\n", encoding="utf-8")
+
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        intel_service=GlobalMarketIntelService(enabled=False),
+    )
+    init_res = arena_mgr.init_arena(
+        500_000_000.0, now_kst=datetime(2026, 12, 12, 18, 0, tzinfo=KST)
+    )
+    assert init_res["status"] == "ARENA_INITIALIZED"
+    assert init_res["total_seed_capital"] == 500_000_000.0
+    assert init_res["per_arm_capital"] == 100_000_000.0
+    assert len(init_res["arms"]) == 5
+    assert init_res["backup_dir"] is not None
+    assert (Path(init_res["backup_dir"]) / "config.json").exists()
+    assert old_report.exists()
+
+    arm_ids = {arm["arm_id"] for arm in init_res["arms"]}
+    assert arm_ids == {
+        "adaptive_news",
+        "defensive_flow",
+        "intraday_flat",
+        "volatility_breakout",
+        "dual_momentum",
+    }
+    for a_id in arm_ids:
+        assert (tmp_path / "arms" / a_id / "config.json").exists()
+        assert (tmp_path / "arms" / a_id / "state.json").exists()
+        assert (tmp_path / "arms" / a_id / "paper_ledger.json").exists()
+
+    # Double init without --reset must raise ValueError
+    with pytest.raises(ValueError, match="already initialized"):
+        arena_mgr.init_arena(500_000_000.0)
+
+    # --reset succeeds cleanly
+    reset_res = arena_mgr.init_arena(500_000_000.0, reset=True)
+    assert reset_res["status"] == "ARENA_INITIALIZED"
+
+
+async def test_shared_market_data_client_fetches_once_across_5_arms(tmp_path: Path) -> None:
+    broker = PaperBroker(initial_cash=500_000_000.0)
+    candle_calls: list[str] = []
+    orig_get_candles = broker.get_daily_candles
+
+    async def counting_get_candles(symbol: str, days: int = 90):
+        candle_calls.append(symbol)
+        return await orig_get_candles(symbol, days=days)
+
+    broker.get_daily_candles = counting_get_candles  # type: ignore[method-assign]
+
+    settings = _mock_settings()
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        market_data_client=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False),
+    )
+    arena_mgr.init_arena(
+        500_000_000.0, now_kst=datetime(2026, 12, 10, 8, 0, tzinfo=KST)
+    )
+
+    await arena_mgr.run_premarket_briefing(
+        now_kst=datetime(2026, 12, 10, 8, 30, tzinfo=KST)
+    )
+    # 8 KOSPI symbols fetched exactly 1x (not 5x8=40) across all 5 arms + context
+    assert len(candle_calls) == 8
+
+    candle_calls.clear()
+    await arena_mgr.run_trade_session(
+        dry_run=True, now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST)
+    )
+    assert len(candle_calls) == 8
+
+    # Direct proxy sanity check for unimplemented order methods
+    proxy = SharedMarketDataClient(broker)
+    with pytest.raises(NotImplementedError):
+        await proxy.get_account_summary()
+
+
+async def test_intraday_flat_eod_flatten_vs_carryover_arms(tmp_path: Path) -> None:
+    broker = PaperBroker(initial_cash=500_000_000.0)
+    _seed_bullish_samsung(broker)
+
+    settings = _mock_settings()
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        market_data_client=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False),
+    )
+    arena_mgr.init_arena(
+        500_000_000.0, now_kst=datetime(2026, 12, 10, 8, 0, tzinfo=KST)
+    )
+
+    morning_res = await arena_mgr.run_trade_session(
+        now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST)
+    )
+    assert morning_res["status"] == "EXECUTED"
+    flat_morning_act = next(
+        a
+        for a in morning_res["arms"]["intraday_flat"]["actions"]
+        if a["symbol"] == "005930"
+    )
+    adapt_morning_act = next(
+        a
+        for a in morning_res["arms"]["adaptive_news"]["actions"]
+        if a["symbol"] == "005930"
+    )
+    assert flat_morning_act["action"] == "ORDER_BUY"
+    assert adapt_morning_act["action"] == "ORDER_BUY"
+
+    # At 15:20 KST (>= 15:05), intraday_flat sells all positions via EOD_FLATTEN
+    # and skips new buys via EOD_FLAT_SKIP, while adaptive_news holds overnight.
+    late_res = await arena_mgr.run_trade_session(
+        now_kst=datetime(2026, 12, 10, 15, 20, tzinfo=KST)
+    )
+    flat_late_actions = late_res["arms"]["intraday_flat"]["actions"]
+    sec_flat = next(a for a in flat_late_actions if a["symbol"] == "005930")
+    other_flat = next(a for a in flat_late_actions if a["symbol"] == "000660")
+    assert sec_flat["action"] == "EOD_FLATTEN"
+    assert other_flat["action"] == "EOD_FLAT_SKIP"
+
+    lb_map = {row["arm_id"]: row for row in late_res["leaderboard"]}
+    assert lb_map["intraday_flat"]["open_positions_count"] == 0
+    assert lb_map["adaptive_news"]["open_positions_count"] >= 1
+
+
+async def test_arena_end_to_end_premarket_trade_review_and_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = PaperBroker(initial_cash=500_000_000.0)
+    _seed_bullish_samsung(broker)
+
+    blob_memory: dict[str, bytes] = {}
+
+    async def fake_put_blob(
+        pathname: str,
+        body: bytes,
+        *,
+        access: str,
+        content_type: str | None = None,
+        add_random_suffix: bool = False,
+        allow_overwrite: bool = False,
+        cache_control_max_age: int | None = None,
+    ) -> SimpleNamespace:
+        blob_memory[pathname] = body
+        return SimpleNamespace(pathname=pathname, url=f"https://blob.vercel/{pathname}")
+
+    async def fake_get_blob(pathname: str, *, access: str) -> SimpleNamespace:
+        return SimpleNamespace(body=blob_memory[pathname])
+
+    import vercel.blob as vblob
+
+    monkeypatch.setattr(vblob, "put_blob", fake_put_blob)
+    monkeypatch.setattr(vblob, "get_blob", fake_get_blob)
+
+    settings = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        blob_read_write_token="vercel_blob_rw_test_tok",
+        blob_store_id="store_test",
+        initial_paper_cash=100_000_000.0,
+        max_single_order_krw=35_000_000.0,
+        max_daily_loss_pct=3.0,
+        max_position_weight_pct=40.0,
+    )
+    store = ReportBlobStore(settings, local_dir=tmp_path)
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        market_data_client=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store,
+    )
+    arena_mgr.init_arena(
+        500_000_000.0, now_kst=datetime(2026, 12, 10, 8, 0, tzinfo=KST)
+    )
+
+    pre = await arena_mgr.run_premarket_briefing(
+        now_kst=datetime(2026, 12, 10, 8, 30, tzinfo=KST)
+    )
+    assert pre["status"] == "PREMARKET_BRIEFED"
+    assert pre["publish"]["cloud_synced"] is True
+
+    trd = await arena_mgr.run_trade_session(
+        now_kst=datetime(2026, 12, 10, 9, 20, tzinfo=KST)
+    )
+    assert trd["status"] == "EXECUTED"
+    assert trd["publish"]["cloud_synced"] is True
+
+    rev = await arena_mgr.run_review_and_improve(
+        now_kst=datetime(2026, 12, 10, 15, 45, tzinfo=KST)
+    )
+    assert rev["status"] == "REVIEWED"
+    assert rev["arena_mode"] is True
+    assert rev["publish"]["cloud_synced"] is True
+    assert Path(rev["report_path"]).exists()
+
+    arena_sum = rev["arena"]
+    leaderboard = arena_sum["leaderboard"]
+    assert [row["rank"] for row in leaderboard] == [1, 2, 3, 4, 5]
+    assert round(sum(row["total_equity"] for row in leaderboard), 2) == round(
+        arena_sum["total_equity"], 2
+    )
+    assert round(sum(row["cash"] for row in leaderboard), 2) == round(
+        arena_sum["total_cash"], 2
+    )
+
+    # Verify cloud snapshot round-trip and no duplicate symbols in aggregated positions
+    loaded = await store.load_snapshot("2026-12-10")
+    assert isinstance(loaded, PublishedReportSnapshot)
+    assert loaded.arena is not None
+    assert loaded.arena.arm_count == 5
+    pos_symbols = [p.symbol for p in loaded.account.positions]
+    assert len(pos_symbols) == len(set(pos_symbols))
+
+    # Challenger arms keep auto_tune=False & KEEP
+    assert rev["arms"]["defensive_flow"]["tuning"]["action"] == "KEEP"
+    assert rev["arms"]["volatility_breakout"]["tuning"]["action"] == "KEEP"
+
+    # MockExperimentManager.get_status() delegates seamlessly while preserving contract
+    delegated_status = MockExperimentManager(settings, base_dir=tmp_path).get_status()
+    assert delegated_status["initialized"] is True
+    assert delegated_status["experiment_id"] == "mock-30d"
+    assert delegated_status["mock_only"] is True
+    assert delegated_status["arena_enabled"] is True
+    assert delegated_status["arm_count"] == 5
+
+    # CLI summary tests (combined & single arm & invalid arm)
+    combined_txt = await build_arena_terminal_summary(arena_mgr, color=False)
+    assert "5전략 아레나 통합 현황" in combined_txt
+    assert "500,000,000원" in combined_txt
+    for arm_label in (
+        "균형 자율학습",
+        "방어 수급중시",
+        "당일청산 (무이월)",
+        "변동성 돌파",
+        "듀얼 모멘텀",
+    ):
+        assert arm_label in combined_txt
+
+    single_txt = await build_arena_terminal_summary(
+        arena_mgr, arm_id="intraday_flat", color=False
+    )
+    assert "[아레나 전략 상세: 당일청산 (무이월) (intraday_flat)]" in single_txt
+
+    with pytest.raises(ValueError, match="Unknown arm_id"):
+        await build_arena_terminal_summary(arena_mgr, arm_id="nonexistent_arm", color=False)

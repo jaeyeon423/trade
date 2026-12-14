@@ -13,6 +13,8 @@ import {
 
 import { formatKRW, formatSignedKRW, formatSignedPct, krxColorClass } from "@/lib/format";
 import type {
+  ArenaArmReport,
+  ArenaReportSummary,
   DailyPostMortem,
   ExperimentReportResponse,
   PreMarketStrategyPlan,
@@ -46,6 +48,12 @@ function formatKstTimestamp(iso: string): string {
 }
 
 function actionBadgeStyle(action: string): { label: string; cls: string } {
+  if (action === "EOD_FLATTEN") {
+    return { label: "당일청산", cls: "border-amber-500/40 bg-amber-500/15 text-amber-200" };
+  }
+  if (action === "EOD_FLAT_SKIP") {
+    return { label: "마감생략", cls: "border-slate-700 bg-slate-800 text-slate-300" };
+  }
   if (action.includes("BUY")) {
     return { label: action, cls: "border-red-500/40 bg-red-500/15 text-red-300" };
   }
@@ -172,6 +180,73 @@ function EquityProgressChart({ snapshot }: { snapshot: PublishedReportSnapshot }
   );
 }
 
+const ARENA_LINE_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#a78bfa", "#fb7185"];
+
+function ArenaComparisonChart({ arena }: { arena: ArenaReportSummary }) {
+  const armsWithHistory = arena.leaderboard.filter((a) => a.daily_snapshots.length >= 2);
+  if (armsWithHistory.length === 0) return null;
+
+  const w = 680;
+  const h = 160;
+  const allVals = armsWithHistory.flatMap((a) =>
+    a.daily_snapshots.flatMap((p) => [p.cumulative_return_pct, p.benchmark_cum_return_pct])
+  );
+  const minVal = Math.min(...allVals, -1);
+  const maxVal = Math.max(...allVals, 1);
+  const span = Math.max(maxVal - minVal, 0.5);
+
+  const buildPath = (pts: ArenaArmReport["daily_snapshots"], pick: (pt: ArenaArmReport["daily_snapshots"][number]) => number) =>
+    pts
+      .map((pt, idx) => {
+        const x = (idx / (pts.length - 1)) * w;
+        const y = h - 14 - ((pick(pt) - minVal) / span) * (h - 28);
+        return `${idx === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  const benchmarkPts = armsWithHistory[0].daily_snapshots;
+
+  return (
+    <div className="mb-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+        <span>5전략 누적 수익률 비교 vs 8종목 B&amp;H</span>
+        <div className="flex flex-wrap items-center gap-3">
+          {armsWithHistory.map((arm, idx) => (
+            <span key={arm.arm_id} className="inline-flex items-center gap-1 text-slate-200">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: ARENA_LINE_COLORS[idx % ARENA_LINE_COLORS.length] }}
+              />
+              {arm.label}
+            </span>
+          ))}
+          <span className="inline-flex items-center gap-1 text-slate-400">
+            <span className="h-2 w-2 rounded-full bg-slate-500" /> B&amp;H
+          </span>
+        </div>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full" aria-label="5전략 누적 수익률 비교 차트">
+        <path
+          d={buildPath(benchmarkPts, (p) => p.benchmark_cum_return_pct)}
+          fill="none"
+          stroke="#64748b"
+          strokeWidth="1.5"
+          strokeDasharray="4 4"
+        />
+        {armsWithHistory.map((arm, idx) => (
+          <path
+            key={arm.arm_id}
+            d={buildPath(arm.daily_snapshots, (p) => p.cumulative_return_pct)}
+            fill="none"
+            stroke={ARENA_LINE_COLORS[idx % ARENA_LINE_COLORS.length]}
+            strokeWidth={idx === 0 ? "2.5" : "1.8"}
+          />
+        ))}
+      </svg>
+    </div>
+  );
+}
+
 export function DailyReportDashboard({
   report,
   loading,
@@ -180,6 +255,7 @@ export function DailyReportDashboard({
   onRefresh,
 }: DailyReportDashboardProps) {
   const [markdownOpen, setMarkdownOpen] = useState(false);
+  const [selectedArmId, setSelectedArmId] = useState<string | null>(null);
 
   if (loading && !report) {
     return (
@@ -327,6 +403,210 @@ export function DailyReportDashboard({
           </p>
         </div>
       </section>
+
+      {/* 5-Strategy Parallel Arena Leaderboard */}
+      {report.arena && report.arena.leaderboard.length > 0 && (() => {
+        const arena = report.arena;
+        const leaderArm =
+          arena.leaderboard.find((a) => a.arm_id === arena.leader_arm_id) ?? arena.leaderboard[0];
+        const selectedArm =
+          arena.leaderboard.find((a) => a.arm_id === selectedArmId) ?? arena.leaderboard[0];
+        return (
+          <section
+            aria-label="5전략 아레나 비교 리더보드"
+            className="rounded-xl border border-emerald-500/30 bg-slate-900/80 p-4"
+          >
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  5억 원 · 5전략 병렬 아레나 리더보드
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  동일 실시간 시세·뉴스·수급으로 5개 전략을 각 1억 원 독립 원장에서 동시 검증합니다.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 text-slate-200">
+                  총 시드 {formatKRW(arena.total_initial_capital)} ({arena.arm_count}전략 분할)
+                </span>
+                {leaderArm && (
+                  <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300">
+                    현재 1위: {leaderArm.label} ({formatSignedPct(leaderArm.cumulative_return_pct)})
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <ArenaComparisonChart arena={arena} />
+
+            <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                    <th className="py-2 pr-2">순위</th>
+                    <th className="py-2 pr-3">전략 (클릭하여 상세 보기)</th>
+                    <th className="py-2 pr-3 text-right">총 평가자산</th>
+                    <th className="py-2 pr-3 text-right">일간</th>
+                    <th className="py-2 pr-3 text-right">누적</th>
+                    <th className="py-2 pr-3 text-right">B&amp;H Alpha</th>
+                    <th className="py-2 pr-3 text-right">MDD</th>
+                    <th className="py-2 pr-3 text-right">현금비중</th>
+                    <th className="py-2 pr-3 text-right">보유/체결</th>
+                    <th className="py-2 text-center">등급</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {arena.leaderboard.map((arm) => {
+                    const isSelected = selectedArm?.arm_id === arm.arm_id;
+                    const armCashPct =
+                      arm.total_equity > 0 ? (arm.cash / arm.total_equity) * 100 : 100;
+                    return (
+                      <tr
+                        key={arm.arm_id}
+                        className={isSelected ? "bg-emerald-500/10" : "hover:bg-slate-900/70"}
+                      >
+                        <td className="py-2 pr-2 font-bold text-slate-200">#{arm.rank}</td>
+                        <td className="py-2 pr-3">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedArmId(arm.arm_id)}
+                            className="text-left focus:outline-none"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-slate-100 underline-offset-2 hover:underline">
+                                {arm.label}
+                              </span>
+                              {arm.auto_tune && (
+                                <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                  자율학습
+                                </span>
+                              )}
+                              {arm.eod_flatten && (
+                                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200">
+                                  당일청산
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[10px] text-slate-400">{arm.params_summary}</p>
+                          </button>
+                        </td>
+                        <td className="py-2 pr-3 text-right font-semibold text-slate-100 whitespace-nowrap">
+                          {formatKRW(arm.total_equity)}
+                        </td>
+                        <td className={`py-2 pr-3 text-right whitespace-nowrap ${krxColorClass(arm.daily_return_pct)}`}>
+                          {formatSignedPct(arm.daily_return_pct)}
+                        </td>
+                        <td className={`py-2 pr-3 text-right font-bold whitespace-nowrap ${krxColorClass(arm.cumulative_return_pct)}`}>
+                          {formatSignedPct(arm.cumulative_return_pct)}
+                        </td>
+                        <td className={`py-2 pr-3 text-right whitespace-nowrap ${krxColorClass(arm.alpha_pct)}`}>
+                          {arm.alpha_pct >= 0 ? "+" : ""}
+                          {arm.alpha_pct.toFixed(2)}%p
+                        </td>
+                        <td className="py-2 pr-3 text-right text-amber-300 whitespace-nowrap">
+                          -{arm.mdd_pct.toFixed(2)}%
+                        </td>
+                        <td className="py-2 pr-3 text-right text-slate-300 whitespace-nowrap">
+                          {armCashPct.toFixed(1)}%
+                        </td>
+                        <td className="py-2 pr-3 text-right text-slate-300 whitespace-nowrap">
+                          {arm.open_positions_count}종목 / {arm.trades_today}건
+                        </td>
+                        <td className="py-2 text-center font-bold text-slate-200">
+                          {arm.post_mortem_grade || "-"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {selectedArm && (
+              <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-emerald-300">
+                      선택 전략 상세: {selectedArm.label}
+                    </span>
+                    <span className="ml-2 text-[11px] text-slate-400">
+                      ({selectedArm.arm_id} · {selectedArm.strategy_label})
+                    </span>
+                    <p className="mt-0.5 text-[11px] text-slate-400">{selectedArm.description}</p>
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+                    <span>시드 {formatKRW(selectedArm.initial_capital)}</span>
+                    <span className={krxColorClass(selectedArm.realized_pnl)}>
+                      실현 {formatSignedKRW(selectedArm.realized_pnl)}
+                    </span>
+                    <span className={krxColorClass(selectedArm.unrealized_pnl)}>
+                      평가 {formatSignedKRW(selectedArm.unrealized_pnl)}
+                    </span>
+                    <span>수수료 {formatKRW(selectedArm.total_fees_paid)}</span>
+                    <span>누적체결 {selectedArm.total_trades}건</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="rounded border border-slate-800/80 bg-slate-900/60 p-2.5">
+                    <p className="mb-1.5 text-[11px] font-semibold text-slate-300">
+                      보유 포지션 ({selectedArm.positions.length}종목)
+                    </p>
+                    {selectedArm.positions.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">보유 종목 없음 (예수금 대기)</p>
+                    ) : (
+                      <ul className="space-y-1 text-[11px]">
+                        {selectedArm.positions.map((pos) => (
+                          <li key={pos.symbol} className="flex items-center justify-between">
+                            <span className="text-slate-200">
+                              {pos.name}({pos.symbol}) {pos.quantity}주 @ {formatKRW(pos.avg_price)}
+                            </span>
+                            <span className={krxColorClass(pos.unrealized_pnl)}>
+                              {formatSignedKRW(pos.unrealized_pnl)} ({formatSignedPct(pos.return_pct)})
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="rounded border border-slate-800/80 bg-slate-900/60 p-2.5">
+                    <p className="mb-1.5 text-[11px] font-semibold text-slate-300">
+                      당일 전략 판단·체결 ({selectedArm.today_actions.length}건)
+                    </p>
+                    {selectedArm.today_actions.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">당일 판단 로그가 없습니다.</p>
+                    ) : (
+                      <ul className="max-h-32 space-y-1 overflow-y-auto text-[11px]">
+                        {selectedArm.today_actions.map((act, idx) => {
+                          const badge = actionBadgeStyle(act.action);
+                          return (
+                            <li
+                              key={`${act.symbol}-${act.action}-${idx}`}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span className="flex items-center gap-1.5 text-slate-200">
+                                <span className={`rounded border px-1 py-0.5 text-[9px] font-bold ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                                {act.symbol_name}
+                                {act.quantity > 0 ? ` ${act.quantity}주` : ""}
+                              </span>
+                              <span className="truncate text-slate-400" title={act.detail}>
+                                {act.detail}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Strategy + Autonomous Tuning Cards */}
       {report.premarket_plan && (

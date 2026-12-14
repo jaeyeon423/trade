@@ -46,6 +46,7 @@ _PRIORITY_ACTIONS = {
     "STOP_LOSS",
     "TRAILING_STOP",
     "INTEL_RISK_EXIT",
+    "EOD_FLATTEN",
     "ORDER_SELL",
     "ORDER_BUY",
     "BLOCKED",
