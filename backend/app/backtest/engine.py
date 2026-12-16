@@ -61,7 +61,7 @@ def create_strategy(config: BacktestRequest | BotStartRequest) -> BaseStrategy:
         return VolatilityBreakoutStrategy(
             breakout_k=config.breakout_k,
             use_noise_filter=config.use_noise_filter,
-            trend_ma_window=config.long_window,
+            trend_ma_window=config.trend_ma_window,
             exit_ma_window=config.short_window,
         )
     return DualMomentumStrategy(

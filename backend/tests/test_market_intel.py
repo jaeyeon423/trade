@@ -124,7 +124,7 @@ async def test_global_intel_service_regimes_and_graceful_fallback() -> None:
             return httpx.Response(200, content=_yahoo_payload([1000.0, 1020.0]))
         return httpx.Response(
             200,
-            content=_rss_payload(["Nvidia Rally Lifts Chipmakers on AI Boom Optimism"]),
+            content=_rss_payload(["SK Hynix Rally Lifts Chipmakers on AI Boom Optimism"]),
         )
 
     client_on = httpx.AsyncClient(transport=httpx.MockTransport(risk_on_handler))
@@ -467,3 +467,162 @@ def test_news_catalyst_strategy_and_symbol_news_defensive_exit() -> None:
     assert rebound_dec.allow_buy is True
     assert rebound_dec.size_multiplier == 0.25
     assert "후행 수급 매도·반등 촉매 비중 0.5x" in rebound_dec.reason
+
+
+async def test_symbol_news_filters_off_target_and_brokerage_headlines() -> None:
+    def rss_handler(request: httpx.Request) -> httpx.Response:
+        q_url = str(request.url)
+        if "finance.yahoo.com" in q_url:
+            return httpx.Response(200, content=_yahoo_payload([100.0, 100.5]))
+        if "%EC%B9%B4%EC%B9%B4%EC%98%A4" in q_url or "Kakao" in q_url:
+            return httpx.Response(
+                200,
+                content=_rss_payload(
+                    [
+                        "작년 1257억서 올해 5166억으로 폭등…안철수, 안랩 주가 뛰자 재산도 급증",
+                        "카카오 주가 3% 반등…AI 신사업 기대감",
+                    ]
+                ),
+            )
+        if "%EA%B8%B0%EC%95%84" in q_url or "Kia" in q_url:
+            return httpx.Response(
+                200,
+                content=_rss_payload(
+                    [
+                        "주가 급락에 인재 이탈 막는다… 엔비디아, 신입사원에 주식 추가 지급",
+                        "기아, 신형 전기차 판매 호조",
+                    ]
+                ),
+            )
+        if "%ED%98%84%EB%8C%80%EC%B0%A8" in q_url or "Hyundai" in q_url:
+            return httpx.Response(
+                200,
+                content=_rss_payload(
+                    [
+                        "SK텔레콤, 순차입금 감소…목표가 상향-현대차",
+                        "현대차증권, 코스피 전망 보고서 발표",
+                        '현대차證 "SK텔레콤 목표가 상향"',
+                        "현대차 전기차 수출 호조 지속",
+                    ]
+                ),
+            )
+        return httpx.Response(200, content=_rss_payload([]))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(rss_handler))
+    svc = GlobalMarketIntelService(http_client=client, enabled=True)
+    snap = await svc.get_snapshot()
+    await client.aclose()
+
+    kakao_news = snap.symbol_news["035720"]
+    assert kakao_news.headline_count == 1
+    assert "안랩" not in kakao_news.top_headline
+    assert "카카오" in kakao_news.top_headline
+
+    kia_news = snap.symbol_news["000270"]
+    assert kia_news.headline_count == 1
+    assert "엔비디아" not in kia_news.top_headline
+    assert "기아" in kia_news.top_headline
+
+    hyundai_news = snap.symbol_news["005380"]
+    assert hyundai_news.headline_count == 1
+    assert "SK텔레콤" not in hyundai_news.top_headline
+    assert "현대차증권" not in hyundai_news.top_headline
+    assert "현대차證" not in hyundai_news.top_headline
+    assert "현대차 전기차" in hyundai_news.top_headline
+
+
+def test_headline_lexicon_and_sector_word_boundaries() -> None:
+    from app.market_intel.models import NewsHeadline
+
+    stumble_sc, _ = score_headline(
+        "South Korea Stocks Stumbled As Doubts Grew Around The AI Boom"
+    )
+    assert stumble_sc < 0.0
+
+    truce_sc, _ = score_headline(
+        "US Expects China Tariff Truce Extension and Cut Tariffs on Goods"
+    )
+    assert truce_sc >= 0.0
+
+    faded_buyback_sc, faded_kw = score_headline(
+        "하이닉스 자사주 매입 약발 끝 … 추가 악재 우려"
+    )
+    assert faded_buyback_sc < -0.2
+    assert "자사주 매입" not in faded_kw
+
+    ended_buyback_sc, ended_kw = score_headline(
+        "KB금융, 7,000억 자사주 매입 끝냈다…연말 받침 하나 빠진다"
+    )
+    assert ended_buyback_sc <= 0.0
+    assert "자사주 매입" not in ended_kw
+
+    _, sec_scores = GlobalMarketIntelService._compute_news_scores(
+        [
+            NewsHeadline(
+                title="Taiwan manufacturers report higher revenue level",
+                source="Reuters",
+                published_at="Wed, 16 Dec 2026 00:00:00 GMT",
+                category="macro",
+                sentiment_score=0.70,
+            ),
+            NewsHeadline(
+                title="Domestic market stays muted",
+                source="Reuters",
+                published_at="Wed, 16 Dec 2026 00:00:00 GMT",
+                category="macro",
+                sentiment_score=-0.30,
+            ),
+        ]
+    )
+    # "ai" in Taiwan and "ev" in revenue/level must NOT inflate internet or auto sectors
+    assert sec_scores["internet"] == sec_scores["bio"]
+    assert sec_scores["auto"] == sec_scores["bio"]
+
+
+def test_news_catalyst_keeps_symbol_news_and_flow_when_macro_degraded() -> None:
+    import pandas as pd
+    import pytest
+
+    df = pd.DataFrame(
+        {
+            "date": [f"2026-12-{i:02d}" for i in range(1, 16)],
+            "open": [100_000.0] * 15,
+            "high": [101_000.0] * 15,
+            "low": [99_000.0] * 15,
+            "close": [100_000.0 + i * 300 for i in range(15)],
+            "volume": [200_000] * 15,
+        }
+    )
+    degraded_intel = GlobalIntelSnapshot(
+        fetched_at="2026-12-16T00:00:00Z",
+        regime="NEUTRAL",
+        degraded=True,
+        symbol_news={
+            "000660": SymbolNewsSummary(
+                symbol="000660",
+                name="SK하이닉스",
+                sentiment_score=0.55,
+                headline_count=3,
+                bias="BULLISH",
+                top_headline="SK하이닉스 HBM 수주 확대",
+            )
+        },
+    )
+    flow = InvestorFlow(
+        symbol="000660",
+        date="2026-12-16",
+        foreign_net_1d=100_000,
+        institution_net_1d=50_000,
+        foreign_net_3d=200_000,
+        institution_net_3d=100_000,
+        flow_score=0.80,
+        summary="동반 순매수",
+    )
+    strat = NewsCatalystStrategy(buy_threshold=0.20)
+    sig, comp, _detail, comps = strat.compute_live_components(
+        df, degraded_intel, "000660", flow=flow
+    )
+    assert sig == 1
+    assert comp >= 0.20
+    assert comps["news"] == pytest.approx(0.55)
+    assert comps["flow"] == pytest.approx(0.80)

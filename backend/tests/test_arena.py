@@ -332,3 +332,72 @@ async def test_arena_end_to_end_premarket_trade_review_and_status(
 
     with pytest.raises(ValueError, match="Unknown arm_id"):
         await build_arena_terminal_summary(arena_mgr, arm_id="nonexistent_arm", color=False)
+
+
+async def test_arena_technical_arms_bypass_risk_off_and_single_arm_run_preserves_unified_state(
+    tmp_path: Path,
+) -> None:
+    from app.market_intel.models import GlobalIntelSnapshot
+
+    class _RiskOffIntelService:
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-16T01:00:00Z",
+                regime="RISK_OFF",
+                combined_score=-0.50,
+                buy_size_multiplier=0.0,
+                tighten_stops=True,
+                risk_off_reasons=["Test RISK_OFF"],
+            )
+
+    broker = PaperBroker(initial_cash=500_000_000.0)
+    _seed_bullish_samsung(broker)
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        market_data_client=broker,
+        intel_service=_RiskOffIntelService(),  # type: ignore[arg-type]
+        report_store=store,
+    )
+    arena_mgr.init_arena(500_000_000.0, now_kst=datetime(2026, 12, 16, 8, 0, tzinfo=KST))
+
+    # Check differentiated arm defaults
+    vb_cfg = ExperimentConfig.model_validate_json(
+        (tmp_path / "arms" / "volatility_breakout" / "config.json").read_text(encoding="utf-8")
+    )
+    dm_cfg = ExperimentConfig.model_validate_json(
+        (tmp_path / "arms" / "dual_momentum" / "config.json").read_text(encoding="utf-8")
+    )
+    flat_cfg = ExperimentConfig.model_validate_json(
+        (tmp_path / "arms" / "intraday_flat" / "config.json").read_text(encoding="utf-8")
+    )
+    assert vb_cfg.use_global_intel is False and vb_cfg.use_investor_flow is False
+    assert dm_cfg.use_global_intel is False and dm_cfg.use_investor_flow is False
+    assert flat_cfg.news_buy_threshold == pytest.approx(0.22)
+    assert flat_cfg.eod_entry_cutoff_hhmm == "13:30"
+
+    # During global RISK_OFF, technical control arm still buys breakout while news arm stays blocked
+    full_res = await arena_mgr.run_trade_session(
+        now_kst=datetime(2026, 12, 16, 10, 20, tzinfo=KST)
+    )
+    vb_sec = next(
+        a for a in full_res["arms"]["volatility_breakout"]["actions"] if a["symbol"] == "005930"
+    )
+    adapt_sec = next(
+        a for a in full_res["arms"]["adaptive_news"]["actions"] if a["symbol"] == "005930"
+    )
+    assert vb_sec["action"] == "ORDER_BUY"
+    assert adapt_sec["action"] != "ORDER_BUY"
+
+    # Single-arm targeted run must NOT clobber unified public_report.json or arena_state.json
+    pub_before = (tmp_path / "public_report.json").read_text(encoding="utf-8")
+    arena_state_before = (tmp_path / "arena_state.json").read_text(encoding="utf-8")
+    single_res = await arena_mgr.run_trade_session(
+        arm_id="adaptive_news",
+        now_kst=datetime(2026, 12, 16, 11, 20, tzinfo=KST),
+    )
+    assert single_res["arm_id"] == "adaptive_news"
+    assert (tmp_path / "public_report.json").read_text(encoding="utf-8") == pub_before
+    assert (tmp_path / "arena_state.json").read_text(encoding="utf-8") == arena_state_before

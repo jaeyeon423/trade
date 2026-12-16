@@ -129,12 +129,10 @@ class NewsCatalystStrategy(BaseStrategy):
         """Compute live signal, composite score, summary, and 4-factor component breakdown."""
         sym_news = intel.symbol_news.get(symbol)
         has_live_intel = (
-            not intel.degraded
-            and (
-                bool(intel.macro_indicators)
-                or bool(intel.headlines)
-                or (sym_news is not None and sym_news.headline_count > 0)
-            )
+            bool(intel.macro_indicators)
+            or bool(intel.headlines)
+            or (sym_news is not None and sym_news.headline_count > 0)
+            or (flow is not None)
         )
         if not has_live_intel:
             baseline = int(self.generate_signals(df).iloc[-1]) if not df.empty else 0

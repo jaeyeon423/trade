@@ -325,3 +325,46 @@ def test_walk_forward_and_strategy_comparison() -> None:
     assert len(cmp.entries) == 4
     assert cmp.recommended_strategy == cmp.entries[0].strategy
     assert cmp.entries[0].score >= cmp.entries[-1].score
+
+
+def test_dual_momentum_emits_persistent_state_signal_and_vb_uses_trend_ma_window() -> None:
+    from app.backtest.engine import create_strategy
+    from app.strategies.volatility_breakout import VolatilityBreakoutStrategy
+
+    # Persistent bull regime should keep emitting 1 rather than only on single crossover bar
+    n = 75
+    dates = pd.bdate_range("2026-01-01", periods=n).strftime("%Y-%m-%d")
+    close = np.linspace(50_000.0, 90_000.0, n)
+    bull_df = pd.DataFrame(
+        {
+            "date": dates,
+            "open": close * 0.995,
+            "high": close * 1.005,
+            "low": close * 0.99,
+            "close": close,
+            "volume": np.full(n, 300_000, dtype=int),
+        }
+    )
+    dm = DualMomentumStrategy(
+        momentum_window=20,
+        trend_ma_window=20,
+        short_window=5,
+        long_window=15,
+    )
+    sigs = dm.generate_signals(bull_df)
+    assert int(sigs.iloc[-1]) == 1
+    assert int((sigs == 1).sum()) >= 5
+
+    # VolatilityBreakout wiring must use trend_ma_window, not long_window
+    strat = create_strategy(
+        BacktestRequest(
+            symbol="005930",
+            strategy=StrategyName.VOLATILITY_BREAKOUT,
+            days=120,
+            short_window=5,
+            long_window=20,
+            trend_ma_window=45,
+        )
+    )
+    assert isinstance(strat, VolatilityBreakoutStrategy)
+    assert strat.trend_ma_window == 45

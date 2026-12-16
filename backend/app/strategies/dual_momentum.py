@@ -50,11 +50,8 @@ class DualMomentumStrategy(BaseStrategy):
         is_bull = ready & (mom > 0.0) & (close_p > trend_ma) & (fast_ema > slow_ema)
         is_bear = ready & ((mom <= 0.0) | (close_p < trend_ma))
 
-        prev_bull = is_bull.shift(1, fill_value=False).astype(bool)
-        prev_bear = is_bear.shift(1, fill_value=True).astype(bool)
-
-        buy_cond = is_bull & ~prev_bull
-        sell_cond = is_bear & ~prev_bear & ~buy_cond
+        buy_cond = is_bull
+        sell_cond = is_bear & ~buy_cond
 
         signals = signals.mask(buy_cond, 1).mask(sell_cond, -1)
         return signals.fillna(0).astype(int)

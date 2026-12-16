@@ -11,6 +11,7 @@ from app.broker.paper_broker import PaperBroker
 from app.config import LiveTradingDisabledError, Settings
 from app.experiment.manager import MockExperimentManager, assert_mock_only
 from app.experiment.models import (
+    ExperimentConfig,
     PublishedReportSnapshot,
     ReportAccountOverview,
     ReportStrategySummary,
@@ -43,7 +44,9 @@ def test_assert_mock_only_blocks_live_environment() -> None:
     with pytest.raises(LiveTradingDisabledError):
         assert_mock_only(Settings(kiwoom_env="live", live_trading_enabled=False))
     with pytest.raises(LiveTradingDisabledError):
-        assert_mock_only(Settings(kiwoom_env="live", live_trading_enabled=True))
+        assert_mock_only(
+            Settings(kiwoom_env="live", live_trading_enabled=True, api_auth_token="test-token")
+        )
     assert_mock_only(_mock_settings())
 
 
@@ -567,3 +570,173 @@ async def test_hourly_trade_passes_preserve_orders_without_stacking_passive_logs
     snap = await store.load_snapshot("2026-12-10")
     assert snap is not None
     assert any(a.symbol == "005930" and a.action == "ORDER_BUY" for a in snap.today_actions)
+
+
+async def test_auto_tune_relaxes_threshold_on_neutral_and_avoids_defense_runaway(
+    tmp_path: Path,
+) -> None:
+    from app.market_intel.models import GlobalIntelSnapshot
+
+    class _SeqIntelService:
+        def __init__(self, regime: str, score: float) -> None:
+            self.regime = regime
+            self.score = score
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-15T06:45:00Z",
+                regime=self.regime,  # type: ignore[arg-type]
+                combined_score=self.score,
+                buy_size_multiplier=0.0 if self.regime == "RISK_OFF" else 1.0,
+                tighten_stops=self.regime == "RISK_OFF",
+            )
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=_SeqIntelService("RISK_OFF", -0.50),  # type: ignore[arg-type]
+        report_store=store,
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-14",
+            end_date="2027-01-13",
+            symbols=["005930", "000660", "035420", "068270"],
+            news_buy_threshold=0.20,
+            stop_loss_atr_mult=2.0,
+            target_volatility_pct=45.0,
+        )
+    )
+
+    # Day 1: RISK_OFF must NOT jump news_buy_threshold to 0.28 (cap at 0.24)
+    await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 14, 15, 45, tzinfo=KST))
+    cfg_after_risk_off = mgr.load_or_init_config(datetime(2026, 12, 14, 16, 0, tzinfo=KST))
+    assert cfg_after_risk_off.news_buy_threshold <= 0.24
+
+    # Simulate 6% drawdown (e.g. peak 106M, current 100M, daily_return=0% in cash):
+    # Day 2 fires DEFENSE_TIGHTEN once, Day 3 flat in cash must NOT slash volatility again!
+    state = mgr.load_state()
+    state.peak_equity = 106_500_000.0
+    mgr.save_state(state)
+    rev2 = await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 15, 15, 45, tzinfo=KST))
+    assert rev2["tuning"]["action"] == "DEFENSE_TIGHTEN"
+    cfg_d2 = mgr.load_or_init_config(datetime(2026, 12, 15, 16, 0, tzinfo=KST))
+    vol_after_d2 = cfg_d2.target_volatility_pct
+
+    rev3 = await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 16, 15, 45, tzinfo=KST))
+    assert rev3["tuning"]["action"] != "DEFENSE_TIGHTEN"
+    cfg_d3 = mgr.load_or_init_config(datetime(2026, 12, 16, 16, 0, tzinfo=KST))
+    vol_after_d3 = cfg_d3.target_volatility_pct
+    assert vol_after_d3 == vol_after_d2
+
+    # When regime recovers to NEUTRAL with mdd=3%, threshold relaxes back toward 0.20
+    mgr.intel_service = _SeqIntelService("NEUTRAL", 0.05)  # type: ignore[assignment]
+    state = mgr.load_state()
+    state.peak_equity = 103_000_000.0
+    mgr.save_state(state)
+    cfg = mgr.load_or_init_config(datetime(2026, 12, 17, 15, 45, tzinfo=KST))
+    cfg.news_buy_threshold = 0.26
+    mgr.save_config(cfg)
+    await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 17, 15, 45, tzinfo=KST))
+    cfg_relaxed = mgr.load_or_init_config(datetime(2026, 12, 17, 16, 0, tzinfo=KST))
+    assert cfg_relaxed.news_buy_threshold == pytest.approx(0.24)
+
+
+async def test_same_day_stop_loss_blocks_rebuy_and_enforces_min_position_cap(
+    tmp_path: Path,
+) -> None:
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    # Trigger strong bullish breakout on 005930
+    c_list = broker._candles["005930"]
+    base_close = c_list[-2].close
+    for i in range(-25, -1):
+        c_list[i] = c_list[i].model_copy(
+            update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+        )
+    breakout_px = round(c_list[-2].close * 1.05, 0)
+    c_list[-1] = Candle(
+        date=c_list[-1].date,
+        open=c_list[-2].close,
+        high=breakout_px * 1.01,
+        low=c_list[-2].close * 0.99,
+        close=breakout_px,
+        volume=2_000_000,
+    )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": breakout_px})
+
+    settings = _mock_settings()  # max_position_weight_pct = 40.0
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store,
+    )
+    cfg = ExperimentConfig(
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        symbols=["005930"],
+        per_symbol_max_weight_pct=18.0,
+    )
+    mgr.save_config(cfg)
+
+    # RiskManager must enforce the tighter 18% cap (not 40% from settings)
+    risk = mgr._build_risk_manager(cfg)
+    assert risk.status().max_position_weight_pct == pytest.approx(18.0)
+
+    # Seed same-day stop-loss key -> subsequent intraday buy attempt is blocked
+    st = mgr.load_state()
+    st.executed_order_keys.append("2026-12-10:005930:SELL")
+    mgr.save_state(st)
+
+    res = await mgr.run_trade_session(now_kst=datetime(2026, 12, 10, 11, 20, tzinfo=KST))
+    assert res["actions"][0]["action"] == "SKIP_STOPPED_TODAY"
+
+
+async def test_eod_entry_cutoff_blocks_late_buys_before_flatten(tmp_path: Path) -> None:
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    c_list = broker._candles["005930"]
+    base_close = c_list[-2].close
+    for i in range(-25, -1):
+        c_list[i] = c_list[i].model_copy(
+            update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+        )
+    breakout_px = round(c_list[-2].close * 1.05, 0)
+    c_list[-1] = Candle(
+        date=c_list[-1].date,
+        open=c_list[-2].close,
+        high=breakout_px * 1.01,
+        low=c_list[-2].close * 0.99,
+        close=breakout_px,
+        volume=2_000_000,
+    )
+    broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": breakout_px})
+
+    settings = _mock_settings()
+    store = ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False)
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=store,
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-10",
+            end_date="2027-01-09",
+            symbols=["005930"],
+            eod_flatten=True,
+            eod_entry_cutoff_hhmm="13:30",
+            eod_flatten_hhmm="15:05",
+        )
+    )
+    late_buy_res = await mgr.run_trade_session(
+        now_kst=datetime(2026, 12, 10, 14, 20, tzinfo=KST)
+    )
+    assert late_buy_res["actions"][0]["action"] == "EOD_CUTOFF_SKIP"

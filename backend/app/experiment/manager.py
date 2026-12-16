@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import statistics
@@ -56,6 +57,7 @@ from app.strategies.indicators import compute_atr, compute_sma
 from app.strategies.news_catalyst import NewsCatalystStrategy
 
 KST = ZoneInfo("Asia/Seoul")
+logger = logging.getLogger(__name__)
 DEFAULT_EXPERIMENT_DIR = (
     Path(__file__).resolve().parents[3] / "experiments" / "mock-30d"
 )
@@ -218,7 +220,7 @@ class MockExperimentManager:
             else self.settings.max_single_order_krw
         )
         effective_max_pos_weight = (
-            max(self.settings.max_position_weight_pct, config.per_symbol_max_weight_pct)
+            min(self.settings.max_position_weight_pct, config.per_symbol_max_weight_pct)
             if config is not None
             else self.settings.max_position_weight_pct
         )
@@ -356,7 +358,11 @@ class MockExperimentManager:
                     and config.use_investor_flow
                     and isinstance(broker, _LIVE_DATA_BROKERS)
                 ):
-                    flow = await broker.get_investor_flow(symbol)
+                    try:
+                        flow = await broker.get_investor_flow(symbol)
+                    except Exception as exc:
+                        logger.warning("Investor flow lookup failed for %s: %s", symbol, exc)
+                        flow = None
                     if flow is not None:
                         flows_map[symbol] = flow
 
@@ -416,7 +422,8 @@ class MockExperimentManager:
                             idempotency_key=flat_key,
                             state=state,
                         )
-                        state.position_peaks.pop(symbol, None)
+                        if log_entry.action != "BLOCKED":
+                            state.position_peaks.pop(symbol, None)
                         session_logs.append(log_entry)
                         continue
                     session_logs.append(
@@ -517,7 +524,8 @@ class MockExperimentManager:
                             idempotency_key=sell_key,
                             state=state,
                         )
-                        state.position_peaks.pop(symbol, None)
+                        if log_entry.action != "BLOCKED":
+                            state.position_peaks.pop(symbol, None)
                         session_logs.append(log_entry)
                         continue
 
@@ -562,6 +570,36 @@ class MockExperimentManager:
                     continue
 
                 if latest_signal == 1:
+                    if (
+                        config.eod_flatten
+                        and config.eod_entry_cutoff_hhmm
+                        and _is_eod_flatten_window(now, config.eod_entry_cutoff_hhmm)
+                    ):
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "EOD_CUTOFF_SKIP",
+                                price=ref_price,
+                                detail=(
+                                    f"당일청산 신규 진입 마감({config.eod_entry_cutoff_hhmm} KST~) "
+                                    f"매수 보류"
+                                ),
+                            )
+                        )
+                        continue
+                    sell_today_key = f"{today}:{symbol}:SELL"
+                    if sell_today_key in state.executed_order_keys:
+                        session_logs.append(
+                            self._log_action(
+                                today,
+                                symbol,
+                                "SKIP_STOPPED_TODAY",
+                                price=ref_price,
+                                detail="당일 손절/청산 이력으로 동일 종목 재진입 차단",
+                            )
+                        )
+                        continue
                     is_scale_in = held is not None and held.quantity > 0
                     if is_scale_in and not config.allow_scale_in:
                         session_logs.append(
@@ -834,6 +872,9 @@ class MockExperimentManager:
                     "TRAILING_STOP",
                     "INTEL_RISK_EXIT",
                     "EOD_FLATTEN",
+                    "EOD_CUTOFF_SKIP",
+                    "EOD_FLAT_SKIP",
+                    "SKIP_STOPPED_TODAY",
                     "BLOCKED",
                     "CHASE_BLOCKED",
                     "INTEL_BLOCKED",
@@ -924,8 +965,10 @@ class MockExperimentManager:
                 open_orders=open_orders,
             )
             record = await broker.place_order(order)
+            risk.record_client_order_id(client_order_id)
             state.executed_order_keys.append(idempotency_key)
             state.executed_order_keys = state.executed_order_keys[-1000:]
+            self.save_state(state)
             updated_account = await broker.get_account_summary()
             fill_px = record.filled_price if record.filled_price > 0 else ref_price
             return updated_account, self._log_action(
@@ -1071,8 +1114,13 @@ class MockExperimentManager:
                 evidence_overfit_risk=str(cur_wf.get("overfit_risk", "HIGH")),
             )
 
-        # Rule 1: Drawdown defense tightening takes highest priority
-        if mdd_pct >= 5.0 or daily_return_pct <= -2.0:
+        # Rule 1: Drawdown defense tightening (avoid infinite runaway while flat)
+        prev_was_defense = bool(
+            state.tuning_history and state.tuning_history[-1].action == "DEFENSE_TIGHTEN"
+        )
+        if daily_return_pct <= -2.0 or (
+            mdd_pct >= 5.0 and not (prev_was_defense and daily_return_pct > -0.5)
+        ):
             new_vol = max(10.0, config.target_volatility_pct - 2.0)
             new_sl = max(1.5, min(config.stop_loss_atr_mult, 1.5))
             if new_vol != config.target_volatility_pct:
@@ -1137,7 +1185,10 @@ class MockExperimentManager:
             if intel_regime == "RISK_OFF" or (
                 intel_regime == "CAUTION" and intel_combined_score <= -0.20
             ):
-                new_thr = min(0.35, max(config.news_buy_threshold, 0.28))
+                new_thr = max(
+                    config.news_buy_threshold,
+                    min(0.24, round(config.news_buy_threshold + 0.02, 2)),
+                )
                 new_sl = min(config.stop_loss_atr_mult, 1.8)
                 if new_thr != config.news_buy_threshold:
                     config.news_buy_threshold = new_thr
@@ -1152,14 +1203,17 @@ class MockExperimentManager:
                     }
                     config.stop_loss_atr_mult = new_sl
             elif (
-                intel_regime == "RISK_ON"
-                and mdd_pct < 2.0
+                intel_regime in {"NEUTRAL", "RISK_ON"}
                 and daily_return_pct >= 0.0
-                and (config.news_buy_threshold > 0.20 or config.stop_loss_atr_mult < 2.0)
+                and (
+                    config.news_buy_threshold > (0.20 if intel_regime == "RISK_ON" else 0.22)
+                    or config.stop_loss_atr_mult < 2.0
+                )
             ):
-                new_thr = max(0.20, round(config.news_buy_threshold - 0.02, 2))
+                floor_thr = 0.20 if intel_regime == "RISK_ON" else 0.22
+                new_thr = max(floor_thr, round(config.news_buy_threshold - 0.02, 2))
                 new_sl = (
-                    max(config.stop_loss_atr_mult, 2.0)
+                    min(2.0, round(config.stop_loss_atr_mult + 0.1, 2))
                     if config.stop_loss_atr_mult < 2.0
                     else config.stop_loss_atr_mult
                 )
@@ -1509,6 +1563,7 @@ class MockExperimentManager:
                 today_actions=today_actions,
                 score_penalties=state.symbol_cooldown_penalties,
             )
+            eval_config = config.model_copy(deep=True)
             post_mortem, pm_param_updates, symbol_penalties = evaluate_daily_post_mortem(
                 today=today,
                 day_number=self._day_number(config, today),
@@ -1610,7 +1665,7 @@ class MockExperimentManager:
                 pub_snap = self._compose_published_snapshot(
                     today=today,
                     session_type="review",
-                    config=config,
+                    config=eval_config,
                     state=state,
                     account=account,
                     intel=intel,
@@ -1621,6 +1676,7 @@ class MockExperimentManager:
                     snapshot=snapshot,
                     report_markdown=report_md,
                     post_mortem=post_mortem,
+                    evaluations_override=evaluations_eod,
                 )
                 publish_res = await self.report_store.publish_snapshot(pub_snap)
 
@@ -2032,6 +2088,7 @@ class MockExperimentManager:
         report_markdown: str | None = None,
         premarket_plan: PreMarketStrategyPlan | None = None,
         post_mortem: DailyPostMortem | None = None,
+        evaluations_override: list[SymbolEvaluationSummary] | None = None,
     ) -> PublishedReportSnapshot:
         if snapshot is not None:
             daily_ret = snapshot.daily_return_pct
@@ -2099,14 +2156,18 @@ class MockExperimentManager:
             use_global_intel=config.use_global_intel,
             use_investor_flow=config.use_investor_flow,
         )
-        evaluations = self._build_symbol_evaluations(
-            config=config,
-            intel=intel,
-            frames=frames,
-            flows=flows,
-            ref_prices=ref_prices,
-            today_actions=today_actions,
-            score_penalties=state.symbol_cooldown_penalties,
+        evaluations = (
+            list(evaluations_override)
+            if evaluations_override is not None
+            else self._build_symbol_evaluations(
+                config=config,
+                intel=intel,
+                frames=frames,
+                flows=flows,
+                ref_prices=ref_prices,
+                today_actions=today_actions,
+                score_penalties=state.symbol_cooldown_penalties,
+            )
         )
         order_actions = {
             "ORDER_BUY",
@@ -2115,6 +2176,8 @@ class MockExperimentManager:
             "TRAILING_STOP",
             "INTEL_RISK_EXIT",
             "EOD_FLATTEN",
+            "EOD_CUTOFF_SKIP",
+            "SKIP_STOPPED_TODAY",
             "INTEL_BLOCKED",
             "REGIME_BLOCKED",
             "CHASE_BLOCKED",
@@ -2369,10 +2432,10 @@ class MockExperimentManager:
         )
         execution_rules = [
             (
-                f"전략 가중치: 종목뉴스 {int(config.news_weight * 100)}% + "
-                f"수급 {int(config.flow_weight * 100)}% + "
-                f"매크로 {int(config.global_weight * 100)}% + "
-                f"단기20일 {int(config.price_weight * 100)}%"
+                f"전략 가중치: 종목뉴스 {round(config.news_weight * 100)}% + "
+                f"수급 {round(config.flow_weight * 100)}% + "
+                f"매크로 {round(config.global_weight * 100)}% + "
+                f"단기20일 {round(config.price_weight * 100)}%"
             ),
             (
                 f"매수 기준: 종합점수 >= {config.news_buy_threshold:+.2f} "

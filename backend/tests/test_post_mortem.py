@@ -562,3 +562,118 @@ def test_post_mortem_chase_trade_return_and_weight_shift() -> None:
     assert updates["news_buy_threshold"] == {"from": 0.15, "to": 0.17}
     assert pm.overall_grade == "D"
     assert not any("전략 적중" in r for r in pm.tomorrow_reflections)
+
+
+def test_post_mortem_grades_same_day_exit_using_actual_exit_price() -> None:
+    cfg = ExperimentConfig(
+        start_date="2026-12-10",
+        end_date="2027-01-09",
+        symbols=["000270", "068270"],
+        news_buy_threshold=0.18,
+    )
+    plan = PreMarketStrategyPlan(
+        date="2026-12-10",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        watch_list=[
+            PreMarketStockPlan(
+                symbol="000270",
+                name="기아",
+                current_price=100_000.0,
+                category="WATCH",
+                composite_score=0.05,
+                news_score=0.0,
+                flow_score=0.0,
+                global_score=0.0,
+                price_score=0.0,
+                atr_stop_price=95_000.0,
+                rationale="중립 관망",
+            ),
+        ],
+        buy_candidates=[
+            PreMarketStockPlan(
+                symbol="068270",
+                name="셀트리온",
+                current_price=220_000.0,
+                category="BUY_CANDIDATE",
+                composite_score=0.25,
+                news_score=0.20,
+                flow_score=0.35,
+                global_score=0.10,
+                price_score=0.15,
+                atr_stop_price=210_000.0,
+                rationale="매수 후보",
+            ),
+        ],
+    )
+    today_logs = [
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="000270",
+            symbol_name="기아",
+            action="ORDER_BUY",
+            quantity=100,
+            price=100_000.0,
+        ),
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="000270",
+            symbol_name="기아",
+            action="EOD_FLATTEN",
+            quantity=100,
+            price=98_000.0,
+        ),
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="068270",
+            symbol_name="셀트리온",
+            action="ORDER_BUY",
+            quantity=80,
+            price=220_000.0,
+        ),
+        TradeActionLog(
+            date="2026-12-10",
+            symbol="068270",
+            symbol_name="셀트리온",
+            action="STOP_LOSS",
+            quantity=80,
+            price=210_100.0,  # -4.50% actual stop fill (not close 215,000)
+        ),
+    ]
+    pm, _, penalties = evaluate_daily_post_mortem(
+        today="2026-12-10",
+        day_number=1,
+        config=cfg,
+        premarket_plan=plan,
+        today_logs=today_logs,
+        ref_prices={"000270": 97_000.0, "068270": 215_000.0},
+        frames={s: pd.DataFrame() for s in cfg.symbols},
+        intel_eod=GlobalIntelSnapshot(fetched_at="2026-12-10T06:45:00Z", regime="NEUTRAL"),
+        flows_eod={},
+        evaluations_eod=[],
+    )
+    by_sym = {r.symbol: r for r in pm.stock_reviews}
+    # Kia was actually bought & flattened at 98,000 (-2.0%), NOT neutral!
+    assert by_sym["000270"].trade_return_pct == pytest.approx(-2.0)
+    assert by_sym["000270"].verdict == "MISS_LOSS"
+    # Celltrion actual stop fill 210,100 vs entry 220,000 = -4.50%
+    assert by_sym["068270"].trade_return_pct == pytest.approx(-4.5)
+    assert by_sym["068270"].verdict == "MISS_LOSS"
+    assert penalties["068270"] == pytest.approx(-0.08)
+
+
+def test_rebalance_factor_weights_distributes_residuals_round_robin() -> None:
+    from app.experiment.post_mortem import _rebalance_factor_weights
+
+    # +0.02 on news/flow -> -0.04 residual split evenly (-0.02/-0.02) across global & price
+    rebalanced = _rebalance_factor_weights(
+        current={"news": 0.40, "flow": 0.25, "global": 0.20, "price": 0.15},
+        deltas={"news": 0.02, "flow": 0.02, "global": 0.0, "price": 0.0},
+        alignments={"news": 0.15, "flow": 0.12, "global": -0.04, "price": -0.05},
+    )
+    assert sum(rebalanced.values()) == pytest.approx(1.00, abs=1e-6)
+    assert rebalanced["news"] == pytest.approx(0.42)
+    assert rebalanced["flow"] == pytest.approx(0.27)
+    assert rebalanced["global"] == pytest.approx(0.18)
+    assert rebalanced["price"] == pytest.approx(0.13)

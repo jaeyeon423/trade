@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 import time
@@ -23,6 +24,8 @@ from app.market_intel.models import (
     SymbolIntelDecision,
     SymbolNewsSummary,
 )
+
+logger = logging.getLogger(__name__)
 
 MACRO_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("^GSPC", "S&P 500"),
@@ -107,6 +110,10 @@ MODERATE_BEARISH: tuple[tuple[str, float], ...] = (
     ("pressure", -0.25),
     ("waver", -0.2),
     ("losses", -0.25),
+    ("stumbled", -0.45),
+    ("stumbles", -0.45),
+    ("doubts", -0.45),
+    ("overspending", -0.4),
 )
 
 STRONG_BULLISH: tuple[tuple[str, float], ...] = (
@@ -148,6 +155,9 @@ MODERATE_BULLISH: tuple[tuple[str, float], ...] = (
     ("growth", 0.3),
     ("boost", 0.35),
     ("bucks trend", 0.4),
+    ("tariff truce", 0.35),
+    ("cut tariffs", 0.35),
+    ("cuts tariffs", 0.35),
 )
 
 CONTRAST_REBOUND_PHRASES: tuple[str, ...] = (
@@ -247,15 +257,95 @@ KO_MODERATE_BULLISH: tuple[tuple[str, float], ...] = (
 )
 
 SYMBOL_NEWS_QUERIES: tuple[tuple[str, str], ...] = (
-    ("005930", '삼성전자 주가 OR "Samsung Electronics" stock when:3d'),
-    ("000660", 'SK하이닉스 주가 OR "SK Hynix" stock when:3d'),
-    ("035420", "네이버 주가 OR NAVER 주식 when:3d"),
-    ("035720", "카카오 주가 OR Kakao 주식 when:3d"),
-    ("005380", '현대차 주가 OR "Hyundai Motor" stock when:3d'),
-    ("000270", "기아 주가 OR Kia 주식 when:3d"),
-    ("105560", 'KB금융 주가 OR "KB Financial" when:3d'),
-    ("068270", "셀트리온 주가 OR Celltrion stock when:3d"),
+    ("005930", '(삼성전자 OR "Samsung Electronics") (주가 OR 주식 OR 실적) when:3d'),
+    ("000660", '(SK하이닉스 OR 하이닉스 OR "SK Hynix") (주가 OR 주식 OR 실적) when:3d'),
+    ("035420", "(네이버 OR NAVER) (주가 OR 주식 OR 실적) when:3d"),
+    ("035720", "(카카오 OR Kakao) (주가 OR 주식 OR 실적) when:3d"),
+    ("005380", '(현대차 OR 현대자동차 OR "Hyundai Motor") (주가 OR 주식 OR 실적) when:3d'),
+    ("000270", '(기아 OR 기아차 OR Kia) (주가 OR 주식 OR 실적) when:3d'),
+    ("105560", '(KB금융 OR "KB Financial") (주가 OR 주식 OR 실적) when:3d'),
+    ("068270", "(셀트리온 OR Celltrion) (주가 OR 주식 OR 실적) when:3d"),
 )
+
+_BROKERAGE_ATTRIBUTION_RE = re.compile(
+    r"\s*[-·/]\s*(?:현대차|삼성|kb|키움|nh|미래에셋|한국투자|신한|하나|메리츠|대신|유안타|유진|교보|iM|LS|IBK)(?:투자)?(?:증권)?\s*$",
+    re.IGNORECASE,
+)
+_NOISE_ORG_TOKEN_RE = re.compile(
+    r"(?:현대차|삼성|kb|신한|하나|미래에셋|한국투자|키움|nh|메리츠|대신)(?:증권|證|투자증권)"
+    r"|카카오페이증권|카카오뱅크|네이버\s*프리미엄콘텐츠|네이버\s*블로그",
+    re.IGNORECASE,
+)
+
+SYMBOL_ENTITY_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "005930": (
+        ("삼성전자", "삼전"),
+        ("samsung electronics",),
+        ("삼성바이오", "삼성sdi", "삼성물산", "삼성생명", "삼성화재", "삼성전기", "삼성중공업"),
+    ),
+    "000660": (
+        ("sk하이닉스", "하이닉스"),
+        ("sk hynix", "hynix"),
+        (),
+    ),
+    "035420": (
+        ("네이버",),
+        ("naver",),
+        (),
+    ),
+    "035720": (
+        ("카카오",),
+        ("kakao",),
+        (),
+    ),
+    "005380": (
+        ("현대차", "현대자동차"),
+        ("hyundai motor",),
+        ("현대모비스", "현대글로비스", "현대건설", "현대로템"),
+    ),
+    "000270": (
+        ("기아", "기아차"),
+        ("kia",),
+        ("기아대책", "기아타이거즈"),
+    ),
+    "105560": (
+        ("kb금융", "kb금융지주"),
+        ("kb financial",),
+        (),
+    ),
+    "068270": (
+        ("셀트리온",),
+        ("celltrion",),
+        ("셀트리온제약",),
+    ),
+}
+
+
+def is_headline_relevant_to_symbol(symbol: str, title: str) -> bool:
+    """Verify the headline's subject actually matches the target listed company."""
+    rule = SYMBOL_ENTITY_RULES.get(symbol)
+    if rule is None:
+        return True
+    ko_aliases, en_aliases, excluded_terms = rule
+
+    cleaned = title.strip()
+    if " - " in cleaned:
+        cleaned = cleaned.rsplit(" - ", 1)[0].strip()
+    cleaned = _BROKERAGE_ATTRIBUTION_RE.sub("", cleaned).strip()
+    cleaned = _NOISE_ORG_TOKEN_RE.sub(" ", cleaned)
+    lowered = cleaned.lower()
+
+    if any(exc in lowered for exc in excluded_terms):
+        # Allow if the exact canonical company name also appears (e.g. 비교 기사)
+        canonical_ko = ko_aliases[0]
+        if canonical_ko not in lowered and not any(
+            re.search(rf"\b{re.escape(alias)}\b", lowered) for alias in en_aliases
+        ):
+            return False
+
+    if any(alias in lowered for alias in ko_aliases):
+        return True
+    return any(re.search(rf"\b{re.escape(alias)}\b", lowered) for alias in en_aliases)
 
 SYMBOL_NEWS_FEEDS: tuple[tuple[str, str], ...] = tuple(
     (
@@ -328,6 +418,44 @@ def score_headline(title: str) -> tuple[float, list[str]]:
     bull_strong, bull_s_kw = _match_keywords(lowered, STRONG_BULLISH)
     bull_mod, bull_m_kw = _match_keywords(lowered, MODERATE_BULLISH)
 
+    if "ai boom" in bull_s_kw and any(
+        neg in lowered
+        for neg in (
+            "doubt",
+            "doubts",
+            "stumble",
+            "stumbled",
+            "stumbles",
+            "bubble",
+            "fears",
+            "concern",
+            "concerns",
+            "selloff",
+            "sell-off",
+            "tumble",
+        )
+    ):
+        bull_strong = round(bull_strong - 0.65, 2)
+        bull_s_kw = [kw for kw in bull_s_kw if kw != "ai boom"]
+
+    if any(
+        relief in lowered
+        for relief in (
+            "tariff truce",
+            "cut tariffs",
+            "cuts tariffs",
+            "tariff cut",
+            "tariff relief",
+            "tariff exemption",
+            "tariff pause",
+            "tariff rate change",
+        )
+    ):
+        removed = sum(1 for kw in bear_s_kw if kw in {"tariff", "tariffs"})
+        if removed:
+            bear_strong = round(bear_strong + 0.55 * removed, 2)
+            bear_s_kw = [kw for kw in bear_s_kw if kw not in {"tariff", "tariffs"}]
+
     ko_bear_strong, ko_bs_kw = _match_ko_keywords(lowered, KO_STRONG_BEARISH)
     ko_bear_mod_skip: set[str] = set()
     if "목표가 하향" in ko_bs_kw or "투자의견 하향" in ko_bs_kw:
@@ -340,7 +468,19 @@ def score_headline(title: str) -> tuple[float, list[str]]:
 
     ko_bull_strong_skip: set[str] = set()
     if "자사주 매입" in lowered and any(
-        neg in lowered for neg in ("종료", "소진", "중단", "철회")
+        neg in lowered
+        for neg in (
+            "종료",
+            "소진",
+            "중단",
+            "철회",
+            "약발 끝",
+            "약발 다",
+            "마무리",
+            "끝냈",
+            "끝내",
+            "완료",
+        )
     ):
         ko_bull_strong_skip.add("자사주 매입")
     ko_bull_strong, ko_us_kw = _match_ko_keywords(
@@ -687,9 +827,9 @@ class GlobalMarketIntelService:
             weight_total += weight
             lowered = h.title.lower()
             for sector, keywords in SECTOR_KEYWORDS.items():
-                if any(kw in lowered for kw in keywords) or (
-                    sector == "semiconductor" and h.category == "semiconductor"
-                ):
+                if any(
+                    re.search(rf"\b{re.escape(kw)}\b", lowered) for kw in keywords
+                ) or (sector == "semiconductor" and h.category == "semiconductor"):
                     sector_vals[sector].append(h.sentiment_score)
 
         overall = _clamp(weighted_sum / max(weight_total, 1.0), -1.0, 1.0)
@@ -749,7 +889,8 @@ class GlobalMarketIntelService:
                     change_1d_pct=round(chg_1d, 2),
                     change_5d_pct=round(chg_5d, 2),
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Yahoo macro fetch failed for %s: %s", symbol, exc)
                 return None
 
         results = await asyncio.gather(*(_one(sym, name) for sym, name in MACRO_SYMBOLS))
@@ -787,7 +928,8 @@ class GlobalMarketIntelService:
                         )
                     )
                 return parsed
-            except Exception:
+            except Exception as exc:
+                logger.warning("Foreign RSS fetch failed for %s: %s", category, exc)
                 return []
 
         nested = await asyncio.gather(*(_one(cat, url) for cat, url in RSS_FEEDS))
@@ -816,7 +958,7 @@ class GlobalMarketIntelService:
                 items = root.findall(".//item")
                 scored: list[tuple[str, str, float, list[str]]] = []
                 seen_titles: set[str] = set()
-                for item in items[:6]:
+                for item in items[:12]:
                     raw_title = (item.findtext("title") or "").strip()
                     if not raw_title:
                         continue
@@ -824,12 +966,16 @@ class GlobalMarketIntelService:
                     source = (source_el.text or "").strip() if source_el is not None else ""
                     if not source and " - " in raw_title:
                         raw_title, source = raw_title.rsplit(" - ", 1)
+                    if not is_headline_relevant_to_symbol(symbol, raw_title):
+                        continue
                     norm = raw_title.lower().strip()
                     if norm in seen_titles:
                         continue
                     seen_titles.add(norm)
                     score, keywords = score_headline(raw_title)
                     scored.append((raw_title[:240], source[:60] or "News", score, keywords))
+                    if len(scored) >= 6:
+                        break
 
                 if not scored:
                     return SymbolNewsSummary(symbol=symbol, name=name)
@@ -866,7 +1012,8 @@ class GlobalMarketIntelService:
                     top_source=top_entry[1],
                     catalysts=catalysts[:6],
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Symbol news RSS fetch failed for %s: %s", symbol, exc)
                 return SymbolNewsSummary(symbol=symbol, name=name)
 
         summaries = await asyncio.gather(*(_one(sym, url) for sym, url in SYMBOL_NEWS_FEEDS))

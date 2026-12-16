@@ -263,8 +263,9 @@ async def build_terminal_summary(
         f"계좌: {mode_label} | 시세: {quote_mode}",
         (
             f"전략: {config.strategy.value} "
-            f"(뉴스 {int(config.news_weight * 100)}% / 수급 {int(config.flow_weight * 100)}% / "
-            f"매크로 {int(config.global_weight * 100)}% / 단기 {int(config.price_weight * 100)}% | "
+            f"(뉴스 {round(config.news_weight * 100)}% / 수급 {round(config.flow_weight * 100)}% / "
+            f"매크로 {round(config.global_weight * 100)}% / "
+            f"단기 {round(config.price_weight * 100)}% | "
             f"매수문턱 +{config.news_buy_threshold:.2f})"
         ),
         sep,

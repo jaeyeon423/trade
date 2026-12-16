@@ -61,6 +61,7 @@ class ExperimentConfig(BaseModel):
     allow_scale_in: bool = False
     max_intraday_chase_pct: float = Field(default=2.0, ge=0.5, le=10.0)
     eod_flatten: bool = False
+    eod_entry_cutoff_hhmm: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     eod_flatten_hhmm: str = Field(default="15:05", pattern=r"^\d{2}:\d{2}$")
 
 

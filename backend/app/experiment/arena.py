@@ -156,7 +156,7 @@ def build_default_5arm_preset(
             arm_id="intraday_flat",
             label="당일청산 (무이월)",
             description=(
-                "장중 적극 진입 후 15:05 KST 전량 청산하여 밤사이 글로벌 갭 리스크 차단"
+                "장중 선별 진입(13:30 마감) 후 15:05 KST 전량 청산하여 밤사이 갭 리스크 차단"
             ),
             initial_capital=per_arm,
         ),
@@ -164,14 +164,16 @@ def build_default_5arm_preset(
             arm_id="volatility_breakout",
             label="변동성 돌파",
             description=(
-                "래리 윌리엄스 변동성 돌파(k=0.5) + 노이즈·추세 필터 기반 단기 모멘텀"
+                "래리 윌리엄스 변동성 돌파(k=0.5) · 매크로필터 OFF 순수 단기 모멘텀 대조군"
             ),
             initial_capital=per_arm,
         ),
         ArenaArmDefinition(
             arm_id="dual_momentum",
             label="듀얼 모멘텀",
-            description="60거래일 절대 모멘텀 + 추세 필터 기반 중기 추세추종",
+            description=(
+                "60거래일 절대 모멘텀 + 추세 필터 · 매크로필터 OFF 순수 중기 추세 대조군"
+            ),
             initial_capital=per_arm,
         ),
     ]
@@ -232,7 +234,7 @@ def build_default_5arm_preset(
             flow_weight=0.27,
             global_weight=0.20,
             price_weight=0.15,
-            news_buy_threshold=0.16,
+            news_buy_threshold=0.22,
             news_sell_threshold=-0.18,
             stop_loss_atr_mult=1.6,
             trailing_stop_atr_mult=2.0,
@@ -245,6 +247,7 @@ def build_default_5arm_preset(
             execution_mode=execution_mode,
             local_initial_cash=per_arm,
             eod_flatten=True,
+            eod_entry_cutoff_hhmm="13:30",
             eod_flatten_hhmm="15:05",
         ),
         "volatility_breakout": ExperimentConfig(
@@ -258,8 +261,8 @@ def build_default_5arm_preset(
             long_window=20,
             trend_ma_window=20,
             use_regime_filter=True,
-            use_global_intel=True,
-            use_investor_flow=True,
+            use_global_intel=False,
+            use_investor_flow=False,
             stop_loss_atr_mult=2.0,
             trailing_stop_atr_mult=2.5,
             target_volatility_pct=40.0,
@@ -282,8 +285,8 @@ def build_default_5arm_preset(
             short_window=5,
             long_window=20,
             use_regime_filter=True,
-            use_global_intel=True,
-            use_investor_flow=True,
+            use_global_intel=False,
+            use_investor_flow=False,
             stop_loss_atr_mult=2.2,
             trailing_stop_atr_mult=3.0,
             target_volatility_pct=40.0,
@@ -311,22 +314,24 @@ def build_default_5arm_preset(
 
 def _summarize_arm_params(cfg: ExperimentConfig) -> str:
     if cfg.strategy == StrategyName.NEWS_CATALYST:
-        flat_txt = f" · {cfg.eod_flatten_hhmm} 청산" if cfg.eod_flatten else ""
+        cutoff_txt = f" · {cfg.eod_entry_cutoff_hhmm} 진입마감" if cfg.eod_entry_cutoff_hhmm else ""
+        flat_txt = f"{cutoff_txt} · {cfg.eod_flatten_hhmm} 청산" if cfg.eod_flatten else ""
         tune_txt = " · 자율보정" if cfg.auto_tune else ""
         return (
-            f"뉴스 {int(cfg.news_weight * 100)} / 수급 {int(cfg.flow_weight * 100)} / "
-            f"매크로 {int(cfg.global_weight * 100)} / 추세 {int(cfg.price_weight * 100)}% | "
+            f"뉴스 {round(cfg.news_weight * 100)} / 수급 {round(cfg.flow_weight * 100)} / "
+            f"매크로 {round(cfg.global_weight * 100)} / 추세 {round(cfg.price_weight * 100)}% | "
             f"문턱 +{cfg.news_buy_threshold:.2f} · "
             f"ATR {cfg.stop_loss_atr_mult}x{flat_txt}{tune_txt}"
         )
+    intel_txt = "" if cfg.use_global_intel else " · 매크로필터 OFF"
     if cfg.strategy == StrategyName.VOLATILITY_BREAKOUT:
         return (
             f"돌파 k={cfg.breakout_k:.1f} · 노이즈필터 {'ON' if cfg.use_noise_filter else 'OFF'} | "
-            f"SMA {cfg.short_window}/{cfg.long_window} · ATR {cfg.stop_loss_atr_mult}x"
+            f"SMA {cfg.short_window}/{cfg.long_window} · ATR {cfg.stop_loss_atr_mult}x{intel_txt}"
         )
     return (
         f"모멘텀 {cfg.momentum_window}일 · 추세SMA {cfg.trend_ma_window}일 | "
-        f"EMA {cfg.short_window}/{cfg.long_window} · ATR {cfg.stop_loss_atr_mult}x"
+        f"EMA {cfg.short_window}/{cfg.long_window} · ATR {cfg.stop_loss_atr_mult}x{intel_txt}"
     )
 
 
@@ -427,7 +432,12 @@ class ArenaExperimentManager:
         if self.settings.broker_mode == "kiwoom":
             return SharedMarketDataClient(KiwoomRestClient(settings=self.settings)), True
         return (
-            SharedMarketDataClient(PaperBroker(initial_cash=self.settings.initial_paper_cash)),
+            SharedMarketDataClient(
+                PaperBroker(
+                    initial_cash=self.settings.initial_paper_cash,
+                    enable_live_quotes=True,
+                )
+            ),
             True,
         )
 
@@ -705,11 +715,11 @@ class ArenaExperimentManager:
 
         today_pm = next(
             (pm for pm in reversed(arm_state.post_mortems) if pm.date == today),
-            arm_state.post_mortems[-1] if arm_state.post_mortems else None,
+            None,
         )
         today_tuning = next(
             (t for t in reversed(arm_state.tuning_history) if t.date == today),
-            arm_state.tuning_history[-1] if arm_state.tuning_history else None,
+            None,
         )
 
         arm_report = ArenaArmReport(
@@ -769,9 +779,14 @@ class ArenaExperimentManager:
         bm_returns: list[float] = []
         for sym, base_p in arena_state.benchmark_base_prices.items():
             px = ref_prices.get(sym, 0.0)
+            if px <= 0:
+                sym_df = frames.get(sym)
+                if sym_df is not None and not sym_df.empty:
+                    px = float(sym_df["close"].iloc[-1])
             if base_p > 0 and px > 0:
                 bm_returns.append((px / base_p - 1.0) * 100.0)
-        benchmark_cum_pct = round(sum(bm_returns) / len(bm_returns), 2) if bm_returns else 0.0
+        bm_cum_raw = sum(bm_returns) / len(bm_returns) if bm_returns else 0.0
+        benchmark_cum_pct = round(bm_cum_raw, 2)
 
         arm_reports: list[ArenaArmReport] = []
         arm_accounts: list[AccountSummary] = []
@@ -782,7 +797,7 @@ class ArenaExperimentManager:
             rep, acct, cfg, st = await self._load_arm_snapshot(
                 arm_def,
                 today=today,
-                benchmark_cum_pct=benchmark_cum_pct,
+                benchmark_cum_pct=bm_cum_raw,
                 shared_client=shared_client,
                 live=live,
             )
@@ -1161,6 +1176,8 @@ class ArenaExperimentManager:
                     shared_intel=intel,
                     publish=False,
                 )
+            if arm_id is not None:
+                return {"arena_mode": True, "arm_id": arm_id, **arm_results[arm_id]}
 
             frames, flows, ref_prices = await self._collect_shared_market_context(
                 arena_cfg, shared_client
@@ -1283,6 +1300,8 @@ class ArenaExperimentManager:
                     shared_intel=intel,
                     publish=False,
                 )
+            if arm_id is not None:
+                return {"arena_mode": True, "arm_id": arm_id, **arm_results[arm_id]}
 
             frames, flows, ref_prices = await self._collect_shared_market_context(
                 arena_cfg, shared_client
@@ -1413,6 +1432,8 @@ class ArenaExperimentManager:
                     shared_intel=intel,
                     publish=False,
                 )
+            if arm_id is not None:
+                return {"arena_mode": True, "arm_id": arm_id, **arm_results[arm_id]}
 
             frames, flows, ref_prices = await self._collect_shared_market_context(
                 arena_cfg, shared_client

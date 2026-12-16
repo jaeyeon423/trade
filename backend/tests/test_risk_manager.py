@@ -129,3 +129,62 @@ def test_risk_manager_blocks_duplicate_client_order_id() -> None:
 
     with pytest.raises(DuplicateOrderError):
         risk.validate_order(order, reference_price=70_000.0, account=account)
+
+
+def test_risk_manager_allows_protective_sell_exceeding_max_single_order() -> None:
+    risk = RiskManager(
+        max_single_order_krw=1_000_000.0,
+        max_daily_loss_pct=3.0,
+        max_position_weight_pct=50.0,
+    )
+    account = _make_account(
+        cash=5_000_000.0,
+        total_equity=10_000_000.0,
+        positions=[
+            Position(
+                symbol="005930",
+                name="삼성전자",
+                quantity=50,
+                avg_price=90_000.0,
+                current_price=100_000.0,
+                market_value=5_000_000.0,
+                unrealized_pnl=500_000.0,
+                return_pct=11.11,
+            )
+        ],
+    )
+    # Protective SELL of full 5M position must NOT be blocked by 1M buy cap
+    full_sell = OrderRequest(
+        symbol="005930", side=OrderSide.SELL, order_type=OrderType.MARKET, quantity=50
+    )
+    risk.validate_order(full_sell, reference_price=100_000.0, account=account)
+
+    # BUY above 1M is still blocked
+    big_buy = OrderRequest(
+        symbol="000660", side=OrderSide.BUY, order_type=OrderType.MARKET, quantity=20
+    )
+    with pytest.raises(RiskViolationError, match="max single order"):
+        risk.validate_order(big_buy, reference_price=100_000.0, account=account)
+
+
+def test_settings_requires_api_auth_token_when_live_enabled() -> None:
+    from app.config import Settings
+
+    with pytest.raises(ValueError, match="API_AUTH_TOKEN"):
+        Settings(
+            broker_mode="kiwoom",
+            kiwoom_env="live",
+            live_trading_enabled=True,
+            kiwoom_app_key="k",
+            kiwoom_secret_key="s",
+            api_auth_token="",
+        )
+
+    # Mock mode continues to allow empty token in local dev
+    mock_s = Settings(
+        broker_mode="paper",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        api_auth_token="",
+    )
+    assert mock_s.kiwoom_env == "mock"

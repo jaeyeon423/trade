@@ -51,6 +51,12 @@ function actionBadgeStyle(action: string): { label: string; cls: string } {
   if (action === "EOD_FLATTEN") {
     return { label: "당일청산", cls: "border-amber-500/40 bg-amber-500/15 text-amber-200" };
   }
+  if (action === "EOD_CUTOFF_SKIP") {
+    return { label: "진입마감", cls: "border-slate-700 bg-slate-800 text-slate-300" };
+  }
+  if (action === "SKIP_STOPPED_TODAY") {
+    return { label: "당일재진입금지", cls: "border-amber-500/30 bg-amber-500/10 text-amber-300" };
+  }
   if (action === "EOD_FLAT_SKIP") {
     return { label: "마감생략", cls: "border-slate-700 bg-slate-800 text-slate-300" };
   }

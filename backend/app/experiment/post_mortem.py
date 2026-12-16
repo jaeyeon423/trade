@@ -69,32 +69,54 @@ def _extract_legacy_factor_scores(rationale: str) -> tuple[float | None, float |
     return macro_val, price_val
 
 
-def _select_executed_action(logs: list[TradeActionLog]) -> tuple[str, float | None]:
+_SELL_EXIT_ACTIONS = {
+    "STOP_LOSS",
+    "TRAILING_STOP",
+    "INTEL_RISK_EXIT",
+    "EOD_FLATTEN",
+    "ORDER_SELL",
+}
+
+
+def _weighted_avg_price(logs: list[TradeActionLog]) -> float | None:
     if not logs:
-        return "HOLD", None
+        return None
+    weighted_qty = sum(item.quantity for item in logs if item.quantity > 0)
+    if weighted_qty > 0:
+        return (
+            sum(item.price * item.quantity for item in logs if item.quantity > 0)
+            / weighted_qty
+        )
+    return logs[0].price
+
+
+def _select_executed_action(
+    logs: list[TradeActionLog],
+) -> tuple[str, float | None, float | None, bool]:
+    if not logs:
+        return "HOLD", None, None, False
     buy_logs = [item for item in logs if item.action == "ORDER_BUY" and item.price > 0]
-    entry_price: float | None = None
-    if buy_logs:
-        weighted_qty = sum(item.quantity for item in buy_logs if item.quantity > 0)
-        if weighted_qty > 0:
-            entry_price = sum(
-                item.price * item.quantity for item in buy_logs if item.quantity > 0
-            ) / weighted_qty
-        else:
-            entry_price = buy_logs[0].price
+    sell_logs = [
+        item for item in logs if item.action in _SELL_EXIT_ACTIONS and item.price > 0
+    ]
+    entry_price = _weighted_avg_price(buy_logs)
+    exit_price = _weighted_avg_price(sell_logs) if buy_logs else None
+    had_buy = bool(buy_logs)
 
     for item in reversed(logs):
         if item.action in _PRIORITY_ACTIONS:
-            return item.action, entry_price
-    return logs[-1].action, entry_price
+            return item.action, entry_price, exit_price, had_buy
+    return logs[-1].action, entry_price, exit_price, had_buy
 
 
 def _classify_stock_verdict(
     planned_category: Literal["BUY_CANDIDATE", "WATCH", "AVOID_OR_SELL"],
     executed_action: str,
     intraday_return_pct: float,
+    *,
+    had_buy: bool = False,
 ) -> tuple[Literal["HIT", "PARTIAL", "MISS_LOSS", "MISS_OPPORTUNITY", "NEUTRAL"], str]:
-    if planned_category == "BUY_CANDIDATE" or executed_action == "ORDER_BUY":
+    if planned_category == "BUY_CANDIDATE" or executed_action == "ORDER_BUY" or had_buy:
         if intraday_return_pct >= 0.5:
             return "HIT", "예측 적중"
         if intraday_return_pct >= -0.5:
@@ -119,6 +141,7 @@ def _diagnose_stock_mismatch(
     *,
     planned_category: Literal["BUY_CANDIDATE", "WATCH", "AVOID_OR_SELL"],
     executed_action: str = "HOLD",
+    had_buy: bool = False,
     verdict: Literal["HIT", "PARTIAL", "MISS_LOSS", "MISS_OPPORTUNITY", "NEUTRAL"],
     planned_price: float = 0.0,
     entry_price: float | None = None,
@@ -136,11 +159,11 @@ def _diagnose_stock_mismatch(
     if verdict == "MISS_LOSS":
         loss_ret = (
             trade_return_pct
-            if (executed_action == "ORDER_BUY" and trade_return_pct is not None)
+            if ((executed_action == "ORDER_BUY" or had_buy) and trade_return_pct is not None)
             else intraday_return_pct
         )
         if (
-            executed_action == "ORDER_BUY"
+            (executed_action == "ORDER_BUY" or had_buy)
             and entry_price is not None
             and planned_price > 0
             and entry_price > planned_price * 1.015
@@ -204,10 +227,11 @@ def _diagnose_stock_mismatch(
     if verdict == "NEUTRAL":
         return f"중립 관망 판단에 부합하는 안정적 등락({intraday_return_pct:+.2f}%)"
 
-    if planned_category == "AVOID_OR_SELL":
+    if planned_category == "AVOID_OR_SELL" and not had_buy:
         flow_txt = f"{morning_flow:+.2f}" if morning_flow is not None else "N/A"
+        prefix = "부분 적중 (소폭 반등)" if verdict == "PARTIAL" else "보류·회피 판단 적중"
         return (
-            f"보류·회피 판단 적중 — 수급({flow_txt})·매크로({global_score:+.2f}) 경계 속 "
+            f"{prefix} — 수급({flow_txt})·매크로({global_score:+.2f}) 경계 속 "
             f"{intraday_return_pct:+.2f}% 마감"
         )
 
@@ -244,12 +268,15 @@ def _rebalance_factor_weights(
             key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), target[k]),
             reverse=True,
         )
+        cursor = 0
         for _ in range(steps):
             moved = False
-            for key in eligible:
+            for offset in range(len(eligible)):
+                key = eligible[(cursor + offset) % len(eligible)]
                 hi = _FACTOR_BOUNDS[key][1]
                 if round(target[key] + 0.01, 2) <= hi:
                     target[key] = round(target[key] + 0.01, 2)
+                    cursor = (cursor + offset + 1) % len(eligible)
                     moved = True
                     break
             if not moved:
@@ -268,12 +295,15 @@ def _rebalance_factor_weights(
         if not eligible:
             eligible = [k for k in _FACTOR_BOUNDS if target[k] > _FACTOR_BOUNDS[k][0]]
         eligible.sort(key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]))
+        cursor = 0
         for _ in range(steps):
             moved = False
-            for key in eligible:
+            for offset in range(len(eligible)):
+                key = eligible[(cursor + offset) % len(eligible)]
                 lo = _FACTOR_BOUNDS[key][0]
                 if round(target[key] - 0.01, 2) >= lo:
                     target[key] = round(target[key] - 0.01, 2)
+                    cursor = (cursor + offset + 1) % len(eligible)
                     moved = True
                     break
             if not moved:
@@ -365,28 +395,32 @@ def evaluate_daily_post_mortem(
                 global_sc = 0.0
                 price_sc = 0.0
 
-        executed_action, entry_px = _select_executed_action(logs_by_sym.get(sym, []))
+        executed_action, entry_px, exit_px, had_buy = _select_executed_action(
+            logs_by_sym.get(sym, [])
+        )
         intraday_ret = (
             round((close_px / planned_px - 1.0) * 100.0, 2)
             if planned_px > 0 and close_px > 0
             else 0.0
         )
+        mark_exit_px = exit_px if (exit_px is not None and exit_px > 0) else close_px
         trade_ret = (
-            round((close_px / entry_px - 1.0) * 100.0, 2)
-            if entry_px is not None and entry_px > 0 and close_px > 0
+            round((mark_exit_px / entry_px - 1.0) * 100.0, 2)
+            if entry_px is not None and entry_px > 0 and mark_exit_px > 0
             else None
         )
         eval_ret = (
             trade_ret
-            if (executed_action == "ORDER_BUY" and trade_ret is not None)
+            if ((executed_action == "ORDER_BUY" or had_buy) and trade_ret is not None)
             else intraday_ret
         )
         verdict, verdict_label = _classify_stock_verdict(
-            planned_cat, executed_action, eval_ret
+            planned_cat, executed_action, eval_ret, had_buy=had_buy
         )
         cause = _diagnose_stock_mismatch(
             planned_category=planned_cat,
             executed_action=executed_action,
+            had_buy=had_buy,
             verdict=verdict,
             planned_price=planned_px,
             entry_price=entry_px,
@@ -594,10 +628,14 @@ def evaluate_daily_post_mortem(
     for rev in stock_reviews:
         eff_ret = (
             rev.trade_return_pct
-            if (rev.executed_action == "ORDER_BUY" and rev.trade_return_pct is not None)
+            if rev.trade_return_pct is not None
             else rev.intraday_return_pct
         )
-        if rev.verdict == "MISS_LOSS" and eff_ret <= -1.5:
+        if (
+            rev.verdict == "MISS_LOSS"
+            and eff_ret <= -1.5
+            and (rev.planned_category == "BUY_CANDIDATE" or rev.trade_return_pct is not None)
+        ):
             symbol_penalties[rev.symbol] = -0.08 if eff_ret <= -3.0 else -0.06
 
     root_causes: list[str] = []

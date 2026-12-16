@@ -127,13 +127,12 @@ class RiskManager:
             raise RiskViolationError("Reference price must be positive for order validation.")
 
         order_notional = effective_price * order.quantity
-        if order_notional > self._max_single_order_krw:
-            raise RiskViolationError(
-                f"Order notional {order_notional:,.0f} KRW exceeds max single order limit "
-                f"{self._max_single_order_krw:,.0f} KRW."
-            )
-
         if order.side == OrderSide.BUY:
+            if order_notional > self._max_single_order_krw:
+                raise RiskViolationError(
+                    f"Order notional {order_notional:,.0f} KRW exceeds max single order limit "
+                    f"{self._max_single_order_krw:,.0f} KRW."
+                )
             if account.daily_start_equity > 0:
                 loss_pct = (
                     (account.daily_start_equity - account.total_equity)

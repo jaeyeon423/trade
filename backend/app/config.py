@@ -54,6 +54,14 @@ class Settings(BaseSettings):
     def _validate_live_config_shape(self) -> Settings:
         if (
             self.kiwoom_env == "live"
+            and self.live_trading_enabled
+            and not self.api_auth_token.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "API_AUTH_TOKEN is required when KIWOOM_ENV=live and LIVE_TRADING_ENABLED=true."
+            )
+        if (
+            self.kiwoom_env == "live"
             and self.broker_mode == "kiwoom"
             and not self.live_trading_enabled
         ):
