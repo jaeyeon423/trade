@@ -612,10 +612,12 @@ async def test_auto_tune_relaxes_threshold_on_neutral_and_avoids_defense_runaway
         )
     )
 
-    # Day 1: RISK_OFF must NOT jump news_buy_threshold to 0.28 (cap at 0.24)
-    await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 14, 15, 45, tzinfo=KST))
+    # Day 1: RISK_OFF must NOT mutate persistent news_buy_threshold or stop_loss_atr_mult
+    rev1 = await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 14, 15, 45, tzinfo=KST))
+    assert rev1["tuning"]["action"] == "KEEP"
     cfg_after_risk_off = mgr.load_or_init_config(datetime(2026, 12, 14, 16, 0, tzinfo=KST))
-    assert cfg_after_risk_off.news_buy_threshold <= 0.24
+    assert cfg_after_risk_off.news_buy_threshold == pytest.approx(0.20)
+    assert cfg_after_risk_off.stop_loss_atr_mult == pytest.approx(2.0)
 
     # Simulate 6% drawdown (e.g. peak 106M, current 100M, daily_return=0% in cash):
     # Day 2 fires DEFENSE_TIGHTEN once, Day 3 flat in cash must NOT slash volatility again!
@@ -633,17 +635,71 @@ async def test_auto_tune_relaxes_threshold_on_neutral_and_avoids_defense_runaway
     vol_after_d3 = cfg_d3.target_volatility_pct
     assert vol_after_d3 == vol_after_d2
 
-    # When regime recovers to NEUTRAL with mdd=3%, threshold relaxes back toward 0.20
+    # Rolling 5-day checkpoint: seed 4 prior post-mortems with consistent MISS_OPPORTUNITY
+    # and run Day 5 in NEUTRAL -> triggers TUNE_PARAMS and updates last_calibration_date.
+    from app.experiment.models import DailyPostMortem, StockPostMortem
+
     mgr.intel_service = _SeqIntelService("NEUTRAL", 0.05)  # type: ignore[assignment]
     state = mgr.load_state()
     state.peak_equity = 103_000_000.0
+    state.last_calibration_date = "2026-12-13"
+    state.post_mortems = [
+        DailyPostMortem(
+            date=dt,
+            day_number=idx,
+            overall_grade="C",
+            verdict_summary="miss opp",
+            hit_rate_pct=50.0,
+            stock_reviews=[
+                StockPostMortem(
+                    symbol="005930",
+                    name="삼성전자",
+                    planned_category="AVOID_OR_SELL",
+                    executed_action="HOLD",
+                    planned_price=100_000.0,
+                    close_price=103_000.0,
+                    intraday_return_pct=3.0,
+                    verdict="MISS_OPPORTUNITY",
+                    verdict_label="기회손실",
+                    expected_composite=-0.20,
+                    news_score=-0.30,
+                    flow_score=0.40,
+                    global_score=-0.20,
+                    price_score=0.30,
+                    mismatch_cause="test",
+                ),
+                StockPostMortem(
+                    symbol="000660",
+                    name="SK하이닉스",
+                    planned_category="AVOID_OR_SELL",
+                    executed_action="HOLD",
+                    planned_price=100_000.0,
+                    close_price=102_800.0,
+                    intraday_return_pct=2.8,
+                    verdict="MISS_OPPORTUNITY",
+                    verdict_label="기회손실",
+                    expected_composite=-0.18,
+                    news_score=-0.25,
+                    flow_score=0.35,
+                    global_score=-0.18,
+                    price_score=0.28,
+                    mismatch_cause="test",
+                ),
+            ],
+        )
+        for idx, dt in enumerate(
+            ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"), start=1
+        )
+    ]
     mgr.save_state(state)
-    cfg = mgr.load_or_init_config(datetime(2026, 12, 17, 15, 45, tzinfo=KST))
-    cfg.news_buy_threshold = 0.26
+    cfg = mgr.load_or_init_config(datetime(2026, 12, 18, 15, 45, tzinfo=KST))
+    cfg.news_buy_threshold = 0.24
     mgr.save_config(cfg)
-    await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 17, 15, 45, tzinfo=KST))
-    cfg_relaxed = mgr.load_or_init_config(datetime(2026, 12, 17, 16, 0, tzinfo=KST))
-    assert cfg_relaxed.news_buy_threshold == pytest.approx(0.24)
+    rev5 = await mgr.run_review_and_improve(now_kst=datetime(2026, 12, 18, 15, 45, tzinfo=KST))
+    assert rev5["tuning"]["action"] == "TUNE_PARAMS"
+    cfg_relaxed = mgr.load_or_init_config(datetime(2026, 12, 18, 16, 0, tzinfo=KST))
+    assert cfg_relaxed.news_buy_threshold == pytest.approx(0.22)
+    assert mgr.load_state().last_calibration_date == "2026-12-18"
 
 
 async def test_same_day_stop_loss_blocks_rebuy_and_enforces_min_position_cap(
@@ -740,3 +796,132 @@ async def test_eod_entry_cutoff_blocks_late_buys_before_flatten(tmp_path: Path) 
         now_kst=datetime(2026, 12, 10, 14, 20, tzinfo=KST)
     )
     assert late_buy_res["actions"][0]["action"] == "EOD_CUTOFF_SKIP"
+
+
+async def test_intraday_chase_guard_default_blocks_1_96_pct_spike(tmp_path: Path) -> None:
+    from app.experiment.models import PreMarketStockPlan, PreMarketStrategyPlan
+    from app.market_intel.models import MacroIndicator, SymbolNewsSummary
+
+    class _ControlledIntel(GlobalMarketIntelService):
+        def __init__(self, news_sent: float) -> None:
+            super().__init__(enabled=False)
+            self._news_sent = news_sent
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-18T01:20:00Z",
+                regime="NEUTRAL",
+                combined_score=0.10,
+                buy_size_multiplier=1.0,
+                macro_indicators=[
+                    MacroIndicator(
+                        symbol="^GSPC",
+                        name="S&P 500",
+                        price=7000.0,
+                        change_1d_pct=0.2,
+                        change_5d_pct=0.5,
+                    )
+                ],
+                symbol_news={
+                    "000660": SymbolNewsSummary(
+                        symbol="000660",
+                        name="SK하이닉스",
+                        sentiment_score=self._news_sent,
+                        headline_count=3,
+                        bias="BULLISH",
+                    )
+                },
+            )
+
+    cfg = ExperimentConfig(
+        start_date="2026-12-14",
+        end_date="2027-01-13",
+        symbols=["000660"],
+        news_buy_threshold=0.18,
+    )
+    assert cfg.max_intraday_chase_pct == pytest.approx(1.5)
+
+    def _setup_broker() -> tuple[PaperBroker, float]:
+        b = PaperBroker(initial_cash=100_000_000.0)
+        c_list = b._candles["000660"]
+        base_close = c_list[-2].close
+        for i in range(-25, 0):
+            c_list[i] = c_list[i].model_copy(
+                update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+            )
+        m_px = c_list[-1].close
+        # +1.96% intraday spike (mirrors 2026-12-18 SK Hynix 1,224,000 -> 1,248,000)
+        spike_px = round(m_px * 1.0196, 0)
+        b._quotes["000660"] = b._quotes["000660"].model_copy(update={"price": spike_px})
+        return b, m_px
+
+    # Marginal composite (+0.20..+0.28 < buy_thr + 0.12 = 0.30) must be CHASE_BLOCKED
+    broker1, morning_px1 = _setup_broker()
+    settings = _mock_settings()
+    mgr1 = MockExperimentManager(
+        settings,
+        base_dir=tmp_path / "marginal",
+        broker=broker1,
+        intel_service=_ControlledIntel(0.35),
+        report_store=ReportBlobStore(settings, local_dir=tmp_path / "marginal", cloud_enabled=False),
+    )
+    mgr1.save_config(cfg)
+    st1 = mgr1.load_state()
+    st1.latest_premarket_plan = PreMarketStrategyPlan(
+        date="2026-12-18",
+        market_stance="CAUTIOUS_WATCH",
+        stance_label="테스트",
+        headline_summary="테스트",
+        watch_list=[
+            PreMarketStockPlan(
+                symbol="000660",
+                name="SK하이닉스",
+                current_price=morning_px1,
+                category="WATCH",
+                composite_score=0.10,
+                news_score=0.15,
+                flow_score=0.0,
+                atr_stop_price=morning_px1 * 0.9,
+                rationale="테스트",
+            )
+        ],
+    )
+    mgr1.save_state(st1)
+    res1 = await mgr1.run_trade_session(now_kst=datetime(2026, 12, 18, 10, 20, tzinfo=KST))
+    assert res1["actions"][0]["action"] == "CHASE_BLOCKED"
+
+    # High conviction (>= buy_thr + 0.12) is allowed through the chase guard
+    broker2, morning_px2 = _setup_broker()
+    mgr2 = MockExperimentManager(
+        settings,
+        base_dir=tmp_path / "conviction",
+        broker=broker2,
+        intel_service=_ControlledIntel(0.95),
+        report_store=ReportBlobStore(
+            settings, local_dir=tmp_path / "conviction", cloud_enabled=False
+        ),
+    )
+    mgr2.save_config(cfg)
+    st2 = mgr2.load_state()
+    st2.latest_premarket_plan = PreMarketStrategyPlan(
+        date="2026-12-18",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        buy_candidates=[
+            PreMarketStockPlan(
+                symbol="000660",
+                name="SK하이닉스",
+                current_price=morning_px2,
+                category="BUY_CANDIDATE",
+                composite_score=0.40,
+                news_score=0.95,
+                flow_score=0.0,
+                atr_stop_price=morning_px2 * 0.9,
+                rationale="테스트",
+            )
+        ],
+    )
+    mgr2.save_state(st2)
+    res2 = await mgr2.run_trade_session(now_kst=datetime(2026, 12, 18, 10, 20, tzinfo=KST))
+    assert res2["actions"][0]["action"] == "ORDER_BUY"

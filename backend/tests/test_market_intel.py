@@ -626,3 +626,135 @@ def test_news_catalyst_keeps_symbol_news_and_flow_when_macro_degraded() -> None:
     assert comp >= 0.20
     assert comps["news"] == pytest.approx(0.55)
     assert comps["flow"] == pytest.approx(0.80)
+
+
+async def test_investor_flow_score_blends_1d_inflection_and_3d_persistence() -> None:
+    import pytest
+
+    from app.market_intel.service import compute_investor_flow_score
+
+    # Sustained dual buy & dual sell keep extreme scores
+    buy_sc, _ = compute_investor_flow_score(100_000, 50_000, 250_000, 120_000)
+    assert buy_sc == pytest.approx(0.80)
+    sell_sc, _ = compute_investor_flow_score(-100_000, -50_000, -250_000, -120_000)
+    assert sell_sc == pytest.approx(-0.80)
+
+    # 3d dual sell flipped by 1d dual buy: 0.6*0.8 + 0.4*(-0.8) = +0.16
+    flip_sc, flip_tag = compute_investor_flow_score(300_000, 150_000, -500_000, -200_000)
+    assert flip_sc == pytest.approx(0.16)
+    assert "전환" in flip_tag
+
+    # KiwoomRestClient.get_investor_flow uses the blended 1d/3d score and summary
+    def kiwoom_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(
+                200,
+                json={"return_code": 0, "token": "mock-tok", "expires_dt": "20991231235959"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "return_code": 0,
+                "stk_invsr_orgn": [
+                    {"dt": "20261218", "frgnr_invsr": "+300000", "orgn": "+150000"},
+                    {"dt": "20261217", "frgnr_invsr": "-400000", "orgn": "-200000"},
+                    {"dt": "20261216", "frgnr_invsr": "-400000", "orgn": "-150000"},
+                ],
+            },
+        )
+
+    settings = Settings(
+        broker_mode="kiwoom",
+        kiwoom_env="mock",
+        live_trading_enabled=False,
+        kiwoom_app_key="k",
+        kiwoom_secret_key="s",
+    )
+    async_client = httpx.AsyncClient(
+        base_url="https://mockapi.kiwoom.com",
+        transport=httpx.MockTransport(kiwoom_handler),
+    )
+    client = KiwoomRestClient(settings=settings, http_client=async_client)
+    try:
+        flow = await client.get_investor_flow("000660")
+        assert flow is not None
+        assert flow.flow_score == pytest.approx(0.16)
+        assert "1일" in flow.summary
+        assert "3일" in flow.summary
+    finally:
+        await client.aclose()
+
+    # evaluate_symbol_intel does NOT hard-block 3d dual sell when 1d inst overrides foreign sell
+    neutral_intel = GlobalIntelSnapshot(
+        fetched_at="2026-12-18T00:00:00Z",
+        regime="NEUTRAL",
+        buy_size_multiplier=1.0,
+    )
+    inst_override_flow = InvestorFlow(
+        symbol="000660",
+        date="2026-12-18",
+        foreign_net_1d=-20_000,
+        institution_net_1d=90_000,
+        foreign_net_3d=-200_000,
+        institution_net_3d=-100_000,
+        flow_score=-0.11,
+        summary="1일 기관 매수 유입",
+    )
+    dec = evaluate_symbol_intel(neutral_intel, "000660", flow=inst_override_flow)
+    assert dec.allow_buy is True
+
+
+async def test_vix_20_to_25_rebound_relief_classifies_neutral() -> None:
+    def _build_handler(vix_prev: float, vix_cur: float, sox_pct: float, nq_pct: float, bear: bool):
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "finance.yahoo.com" in url:
+                if "%5EVIX" in url:
+                    return httpx.Response(200, content=_yahoo_payload([vix_prev, vix_cur]))
+                if "%5ESOX" in url:
+                    return httpx.Response(
+                        200, content=_yahoo_payload([1000.0, 1000.0 * (1.0 + sox_pct / 100.0)])
+                    )
+                if "%5EIXIC" in url:
+                    return httpx.Response(
+                        200, content=_yahoo_payload([1000.0, 1000.0 * (1.0 + nq_pct / 100.0)])
+                    )
+                if "KRW" in url:
+                    return httpx.Response(200, content=_yahoo_payload([1330.0, 1325.0]))
+                return httpx.Response(
+                    200, content=_yahoo_payload([1000.0, 1000.0 if bear else 1010.0])
+                )
+            headline = (
+                "Stocks Fall Amid Fed Rate Hike Fears"
+                if bear
+                else "Chipmakers Rally Strongly on AI Boom Demand"
+            )
+            return httpx.Response(200, content=_rss_payload([headline]))
+
+        return handler
+
+    # Case 1: VIX 24.5 -> 22.8 (falling), SOX +5.5%, NASDAQ +1.8%, bullish news -> NEUTRAL relief
+    c1 = httpx.AsyncClient(
+        transport=httpx.MockTransport(_build_handler(24.5, 22.8, 5.5, 1.8, False))
+    )
+    snap1 = await GlobalMarketIntelService(http_client=c1, enabled=True).get_snapshot()
+    await c1.aclose()
+    assert snap1.regime == "NEUTRAL"
+    assert snap1.buy_size_multiplier == 1.0
+    assert snap1.tighten_stops is False
+
+    # Case 2: VIX 26.0 (>= 25) stays CAUTION even with strong rally
+    c2 = httpx.AsyncClient(
+        transport=httpx.MockTransport(_build_handler(27.0, 26.0, 5.5, 1.8, False))
+    )
+    snap2 = await GlobalMarketIntelService(http_client=c2, enabled=True).get_snapshot()
+    await c2.aclose()
+    assert snap2.regime == "CAUTION"
+
+    # Case 3: VIX 22.5 with flat/negative tape stays CAUTION
+    c3 = httpx.AsyncClient(
+        transport=httpx.MockTransport(_build_handler(23.0, 22.5, 0.2, 0.1, True))
+    )
+    snap3 = await GlobalMarketIntelService(http_client=c3, enabled=True).get_snapshot()
+    await c3.aclose()
+    assert snap3.regime == "CAUTION"

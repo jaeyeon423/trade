@@ -220,6 +220,8 @@ def test_post_mortem_threshold_tightens_and_relaxes() -> None:
         end_date="2027-01-09",
         symbols=["005930", "000660", "005380", "068270"],
         news_buy_threshold=0.22,
+        calibration_interval_days=1,
+        calibration_window_days=1,
     )
     intel_ok = GlobalIntelSnapshot(fetched_at="2026-12-10T06:45:00Z", regime="NEUTRAL")
     # Case 1: MISS_LOSS & buy_avg < -0.5 -> threshold tightens +0.02 (0.24)
@@ -458,6 +460,8 @@ def test_post_mortem_chase_trade_return_and_weight_shift() -> None:
         global_weight=0.20,
         price_weight=0.15,
         news_buy_threshold=0.15,
+        calibration_interval_days=1,
+        calibration_window_days=1,
     )
     plan = PreMarketStrategyPlan(
         date="2026-12-10",
@@ -677,3 +681,244 @@ def test_rebalance_factor_weights_distributes_residuals_round_robin() -> None:
     assert rebalanced["flow"] == pytest.approx(0.27)
     assert rebalanced["global"] == pytest.approx(0.18)
     assert rebalanced["price"] == pytest.approx(0.13)
+
+
+def test_rebalance_never_rewards_negative_alignment_factor_above_prior() -> None:
+    from app.experiment.post_mortem import _rebalance_factor_weights
+
+    # Exact 2026-12-18 case: news alignment is negative (-0.053) and already above prior (0.35).
+    # Penalized flow/price freed +0.04; it MUST go to positive-alignment global, NOT news.
+    dec18 = _rebalance_factor_weights(
+        current={"news": 0.42, "flow": 0.25, "global": 0.20, "price": 0.13},
+        deltas={"news": 0.0, "flow": -0.02, "global": 0.0, "price": -0.02},
+        alignments={"news": -0.053, "flow": -0.153, "global": 0.036, "price": -0.107},
+    )
+    assert sum(dec18.values()) == pytest.approx(1.00, abs=1e-6)
+    assert dec18["news"] <= 0.42
+    assert dec18["global"] > 0.20
+
+    # All-negative alignment case: freed weight mean-reverts toward below-prior factors,
+    # NOT inflating news (0.44 > prior 0.35).
+    all_neg = _rebalance_factor_weights(
+        current={"news": 0.44, "flow": 0.23, "global": 0.22, "price": 0.11},
+        deltas={"news": 0.0, "flow": -0.02, "global": 0.0, "price": -0.02},
+        alignments={"news": -0.05, "flow": -0.15, "global": -0.02, "price": -0.11},
+    )
+    assert sum(all_neg.values()) == pytest.approx(1.00, abs=1e-6)
+    assert all_neg["news"] <= 0.44
+
+
+def test_post_mortem_holds_parameters_during_5_day_window_and_calibrates_on_day_5() -> None:
+    from app.experiment.models import DailyPostMortem, StockPostMortem
+
+    cfg = ExperimentConfig(
+        start_date="2026-12-14",
+        end_date="2027-01-13",
+        symbols=["005930", "000660", "035420", "068270"],
+        news_weight=0.35,
+        flow_weight=0.25,
+        global_weight=0.20,
+        price_weight=0.20,
+        news_buy_threshold=0.18,
+    )
+    assert cfg.calibration_interval_days == 5
+    assert cfg.calibration_window_days == 5
+
+    def _make_day_plan(dt: str) -> PreMarketStrategyPlan:
+        return PreMarketStrategyPlan(
+            date=dt,
+            market_stance="SELECTIVE_BUY",
+            stance_label="테스트",
+            headline_summary="테스트",
+            buy_candidates=[
+                PreMarketStockPlan(
+                    symbol="005930",
+                    name="삼성전자",
+                    current_price=100_000.0,
+                    category="BUY_CANDIDATE",
+                    composite_score=0.25,
+                    news_score=0.50,
+                    flow_score=-0.50,
+                    global_score=0.40,
+                    price_score=-0.30,
+                    atr_stop_price=95_000.0,
+                    rationale="테스트",
+                ),
+                PreMarketStockPlan(
+                    symbol="000660",
+                    name="SK하이닉스",
+                    current_price=100_000.0,
+                    category="BUY_CANDIDATE",
+                    composite_score=0.22,
+                    news_score=0.45,
+                    flow_score=-0.40,
+                    global_score=0.35,
+                    price_score=-0.25,
+                    atr_stop_price=95_000.0,
+                    rationale="테스트",
+                ),
+            ],
+            avoid_or_sell_list=[
+                PreMarketStockPlan(
+                    symbol="035420",
+                    name="NAVER",
+                    current_price=100_000.0,
+                    category="AVOID_OR_SELL",
+                    composite_score=-0.22,
+                    news_score=-0.45,
+                    flow_score=0.50,
+                    global_score=-0.35,
+                    price_score=0.35,
+                    atr_stop_price=95_000.0,
+                    rationale="테스트",
+                ),
+                PreMarketStockPlan(
+                    symbol="068270",
+                    name="셀트리온",
+                    current_price=100_000.0,
+                    category="AVOID_OR_SELL",
+                    composite_score=-0.20,
+                    news_score=-0.40,
+                    flow_score=0.40,
+                    global_score=-0.30,
+                    price_score=0.30,
+                    atr_stop_price=95_000.0,
+                    rationale="테스트",
+                ),
+            ],
+        )
+
+    intel_ok = GlobalIntelSnapshot(fetched_at="2026-12-18T06:45:00Z", regime="NEUTRAL")
+    ref_px = {
+        "005930": 102_500.0,
+        "000660": 102_200.0,
+        "035420": 97_500.0,
+        "068270": 97_800.0,
+    }
+    frames = {s: pd.DataFrame() for s in cfg.symbols}
+
+    # Build 4 prior days with consistent news/global alignment (+), flow/price misalignment (-)
+    prior_pms: list[DailyPostMortem] = []
+    for day_idx, dt in enumerate(
+        ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"), start=1
+    ):
+        reviews = [
+            StockPostMortem(
+                symbol="005930",
+                name="삼성전자",
+                planned_category="BUY_CANDIDATE",
+                executed_action="HOLD",
+                planned_price=100_000.0,
+                close_price=102_500.0,
+                intraday_return_pct=2.5,
+                verdict="HIT",
+                verdict_label="예측 적중",
+                expected_composite=0.25,
+                news_score=0.50,
+                flow_score=-0.50,
+                global_score=0.40,
+                price_score=-0.30,
+                mismatch_cause="ok",
+            ),
+            StockPostMortem(
+                symbol="000660",
+                name="SK하이닉스",
+                planned_category="BUY_CANDIDATE",
+                executed_action="HOLD",
+                planned_price=100_000.0,
+                close_price=102_200.0,
+                intraday_return_pct=2.2,
+                verdict="HIT",
+                verdict_label="예측 적중",
+                expected_composite=0.22,
+                news_score=0.45,
+                flow_score=-0.40,
+                global_score=0.35,
+                price_score=-0.25,
+                mismatch_cause="ok",
+            ),
+            StockPostMortem(
+                symbol="035420",
+                name="NAVER",
+                planned_category="AVOID_OR_SELL",
+                executed_action="HOLD",
+                planned_price=100_000.0,
+                close_price=97_500.0,
+                intraday_return_pct=-2.5,
+                verdict="HIT",
+                verdict_label="회피 적중",
+                expected_composite=-0.22,
+                news_score=-0.45,
+                flow_score=0.50,
+                global_score=-0.35,
+                price_score=0.35,
+                mismatch_cause="ok",
+            ),
+            StockPostMortem(
+                symbol="068270",
+                name="셀트리온",
+                planned_category="AVOID_OR_SELL",
+                executed_action="HOLD",
+                planned_price=100_000.0,
+                close_price=97_800.0,
+                intraday_return_pct=-2.2,
+                verdict="HIT",
+                verdict_label="회피 적중",
+                expected_composite=-0.20,
+                news_score=-0.40,
+                flow_score=0.40,
+                global_score=-0.30,
+                price_score=0.30,
+                mismatch_cause="ok",
+            ),
+        ]
+        prior_pms.append(
+            DailyPostMortem(
+                date=dt,
+                day_number=day_idx,
+                overall_grade="A",
+                verdict_summary="ok",
+                hit_rate_pct=100.0,
+                stock_reviews=reviews,
+            )
+        )
+
+    # Day 4 (3 prior + today = 4 < 5): hold weights & log accumulation message
+    pm_d4, updates_d4, _ = evaluate_daily_post_mortem(
+        today="2026-12-17",
+        day_number=4,
+        config=cfg,
+        premarket_plan=_make_day_plan("2026-12-17"),
+        today_logs=[],
+        ref_prices=ref_px,
+        frames=frames,
+        intel_eod=intel_ok,
+        flows_eod={},
+        evaluations_eod=[],
+        historical_post_mortems=prior_pms[:3],
+        last_calibration_date=None,
+    )
+    assert updates_d4 == {}
+    assert all(fd.next_weight == fd.current_weight for fd in pm_d4.factor_diagnostics)
+    assert any("표본 누적 중" in ref for ref in pm_d4.tomorrow_reflections)
+
+    # Day 5 (4 prior + today = 5 >= 5): calibrate weights from pooled 5-day reviews
+    pm_d5, updates_d5, _ = evaluate_daily_post_mortem(
+        today="2026-12-18",
+        day_number=5,
+        config=cfg,
+        premarket_plan=_make_day_plan("2026-12-18"),
+        today_logs=[],
+        ref_prices=ref_px,
+        frames=frames,
+        intel_eod=intel_ok,
+        flows_eod={},
+        evaluations_eod=[],
+        historical_post_mortems=prior_pms,
+        last_calibration_date=None,
+    )
+    assert updates_d5
+    next_w = {fd.factor: fd.next_weight for fd in pm_d5.factor_diagnostics}
+    assert sum(next_w.values()) == pytest.approx(1.00, abs=1e-6)
+    assert next_w["news"] > cfg.news_weight
+    assert next_w["flow"] < cfg.flow_weight

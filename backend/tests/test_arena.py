@@ -101,7 +101,7 @@ async def test_arena_init_500m_backup_and_safety_locks(tmp_path: Path) -> None:
     arm_ids = {arm["arm_id"] for arm in init_res["arms"]}
     assert arm_ids == {
         "adaptive_news",
-        "defensive_flow",
+        "mean_reversion",
         "intraday_flat",
         "volatility_breakout",
         "dual_momentum",
@@ -301,7 +301,7 @@ async def test_arena_end_to_end_premarket_trade_review_and_status(
     assert len(pos_symbols) == len(set(pos_symbols))
 
     # Challenger arms keep auto_tune=False & KEEP
-    assert rev["arms"]["defensive_flow"]["tuning"]["action"] == "KEEP"
+    assert rev["arms"]["mean_reversion"]["tuning"]["action"] == "KEEP"
     assert rev["arms"]["volatility_breakout"]["tuning"]["action"] == "KEEP"
 
     # MockExperimentManager.get_status() delegates seamlessly while preserving contract
@@ -318,7 +318,7 @@ async def test_arena_end_to_end_premarket_trade_review_and_status(
     assert "500,000,000원" in combined_txt
     for arm_label in (
         "균형 자율학습",
-        "방어 수급중시",
+        "과매도 역추세",
         "당일청산 (무이월)",
         "변동성 돌파",
         "듀얼 모멘텀",
@@ -364,6 +364,14 @@ async def test_arena_technical_arms_bypass_risk_off_and_single_arm_run_preserves
     arena_mgr.init_arena(500_000_000.0, now_kst=datetime(2026, 12, 16, 8, 0, tzinfo=KST))
 
     # Check differentiated arm defaults
+    from app.models.schemas import StrategyName
+
+    adapt_cfg = ExperimentConfig.model_validate_json(
+        (tmp_path / "arms" / "adaptive_news" / "config.json").read_text(encoding="utf-8")
+    )
+    mr_cfg = ExperimentConfig.model_validate_json(
+        (tmp_path / "arms" / "mean_reversion" / "config.json").read_text(encoding="utf-8")
+    )
     vb_cfg = ExperimentConfig.model_validate_json(
         (tmp_path / "arms" / "volatility_breakout" / "config.json").read_text(encoding="utf-8")
     )
@@ -375,7 +383,28 @@ async def test_arena_technical_arms_bypass_risk_off_and_single_arm_run_preserves
     )
     assert vb_cfg.use_global_intel is False and vb_cfg.use_investor_flow is False
     assert dm_cfg.use_global_intel is False and dm_cfg.use_investor_flow is False
-    assert flat_cfg.news_buy_threshold == pytest.approx(0.22)
+    assert mr_cfg.strategy == StrategyName.RSI_MEAN_REVERSION
+    assert mr_cfg.rsi_period == 7
+    assert mr_cfg.rsi_oversold == pytest.approx(35.0)
+    assert mr_cfg.rsi_overbought == pytest.approx(68.0)
+    assert mr_cfg.use_regime_filter is False
+    assert mr_cfg.use_global_intel is True
+    assert mr_cfg.use_investor_flow is False
+    assert mr_cfg.auto_tune is False
+    # Clean A/B parity between adaptive_news and intraday_flat
+    assert adapt_cfg.news_weight == pytest.approx(0.35)
+    assert adapt_cfg.flow_weight == pytest.approx(0.25)
+    assert adapt_cfg.global_weight == pytest.approx(0.20)
+    assert adapt_cfg.price_weight == pytest.approx(0.20)
+    assert adapt_cfg.news_buy_threshold == pytest.approx(0.18)
+    assert adapt_cfg.max_intraday_chase_pct == pytest.approx(1.5)
+    assert adapt_cfg.calibration_interval_days == 5
+    assert flat_cfg.news_weight == pytest.approx(0.35)
+    assert flat_cfg.flow_weight == pytest.approx(0.25)
+    assert flat_cfg.global_weight == pytest.approx(0.20)
+    assert flat_cfg.price_weight == pytest.approx(0.20)
+    assert flat_cfg.news_buy_threshold == pytest.approx(0.18)
+    assert flat_cfg.max_intraday_chase_pct == pytest.approx(1.5)
     assert flat_cfg.eod_entry_cutoff_hhmm == "13:30"
 
     # During global RISK_OFF, technical control arm still buys breakout while news arm stays blocked
@@ -401,3 +430,130 @@ async def test_arena_technical_arms_bypass_risk_off_and_single_arm_run_preserves
     assert single_res["arm_id"] == "adaptive_news"
     assert (tmp_path / "public_report.json").read_text(encoding="utf-8") == pub_before
     assert (tmp_path / "arena_state.json").read_text(encoding="utf-8") == arena_state_before
+
+
+async def test_arena_mean_reversion_arm_buys_oversold_recovery_and_respects_risk_off(
+    tmp_path: Path,
+) -> None:
+    from app.market_intel.models import GlobalIntelSnapshot
+
+    class _RegimeIntelService:
+        def __init__(self, regime: str) -> None:
+            self.regime = regime
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-21T01:00:00Z",
+                regime=self.regime,  # type: ignore[arg-type]
+                combined_score=-0.50 if self.regime == "RISK_OFF" else 0.05,
+                buy_size_multiplier=0.0 if self.regime == "RISK_OFF" else 1.0,
+                tighten_stops=self.regime == "RISK_OFF",
+                risk_off_reasons=["Test RISK_OFF"] if self.regime == "RISK_OFF" else [],
+            )
+
+    def _seed_oversold_recovery(broker: PaperBroker) -> None:
+        c_list = broker._candles["005930"]
+        # Steady flat base, sharp selloff to push RSI(7) <= 35, then slight bounce > 35
+        base = 80_000.0
+        n = len(c_list)
+        for i in range(n - 30, n - 1):
+            if i < n - 10:
+                px = base
+            else:
+                step = i - (n - 10)
+                px = base * (0.985 ** (step + 1))
+            c_list[i] = c_list[i].model_copy(
+                update={"open": px, "high": px * 1.005, "low": px * 0.995, "close": px}
+            )
+        rebound_px = round(c_list[-2].close * 1.03, 0)
+        c_list[-1] = Candle(
+            date=c_list[-1].date,
+            open=c_list[-2].close,
+            high=rebound_px * 1.005,
+            low=c_list[-2].close * 0.995,
+            close=rebound_px,
+            volume=1_500_000,
+        )
+        broker._quotes["005930"] = broker._quotes["005930"].model_copy(update={"price": rebound_px})
+
+    broker = PaperBroker(initial_cash=500_000_000.0)
+    _seed_oversold_recovery(broker)
+    settings = _mock_settings()
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        market_data_client=broker,
+        intel_service=_RegimeIntelService("NEUTRAL"),  # type: ignore[arg-type]
+        report_store=ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False),
+    )
+    arena_mgr.init_arena(500_000_000.0, now_kst=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+
+    # NEUTRAL regime: mean_reversion buys oversold recovery even though price < SMA20
+    res_neutral = await arena_mgr.run_trade_session(
+        arm_id="mean_reversion",
+        now_kst=datetime(2026, 12, 21, 10, 20, tzinfo=KST),
+    )
+    mr_act = next(a for a in res_neutral["actions"] if a["symbol"] == "005930")
+    assert mr_act["action"] == "ORDER_BUY"
+
+    # RISK_OFF regime: mean_reversion blocks new buy via INTEL_BLOCKED
+    broker2 = PaperBroker(initial_cash=500_000_000.0)
+    _seed_oversold_recovery(broker2)
+    arena_mgr2 = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path / "risk_off",
+        market_data_client=broker2,
+        intel_service=_RegimeIntelService("RISK_OFF"),  # type: ignore[arg-type]
+        report_store=ReportBlobStore(
+            settings, local_dir=tmp_path / "risk_off", cloud_enabled=False
+        ),
+    )
+    arena_mgr2.init_arena(500_000_000.0, now_kst=datetime(2026, 12, 21, 8, 0, tzinfo=KST))
+    res_off = await arena_mgr2.run_trade_session(
+        arm_id="mean_reversion",
+        now_kst=datetime(2026, 12, 21, 10, 20, tzinfo=KST),
+    )
+    mr_act_off = next(a for a in res_off["actions"] if a["symbol"] == "005930")
+    assert mr_act_off["action"] == "INTEL_BLOCKED"
+
+    # Terminal detail summary shows RSI(7) parameters instead of hardcoded news weights
+    detail_txt = await build_arena_terminal_summary(
+        arena_mgr, arm_id="mean_reversion", color=False
+    )
+    assert "RSI(7)" in detail_txt
+
+
+async def test_arena_offline_summary_preserves_recorded_benchmark_alpha(tmp_path: Path) -> None:
+    from app.experiment.models import DailySnapshot
+    from app.models.schemas import StrategyName
+
+    settings = _mock_settings()
+    arena_mgr = ArenaExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        intel_service=GlobalMarketIntelService(enabled=False),
+        report_store=ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False),
+    )
+    arena_mgr.init_arena(500_000_000.0, now_kst=datetime(2026, 12, 14, 8, 0, tzinfo=KST))
+    st = arena_mgr.load_arena_state()
+    st.daily_snapshots = [
+        DailySnapshot(
+            date="2026-12-18",
+            day_number=5,
+            strategy=StrategyName.NEWS_CATALYST,
+            total_equity=500_000_000.0,
+            cash=500_000_000.0,
+            unrealized_pnl=0.0,
+            daily_return_pct=0.0,
+            cumulative_return_pct=0.0,
+            benchmark_cum_return_pct=-3.18,
+            alpha_pct=3.18,
+            mdd_pct=0.0,
+            open_positions_count=0,
+            trades_today=0,
+        )
+    ]
+    arena_mgr.save_arena_state(st)
+
+    txt = await build_arena_terminal_summary(arena_mgr, live=False, color=False)
+    assert "+3.18%p" in txt
