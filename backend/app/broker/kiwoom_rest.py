@@ -609,21 +609,9 @@ class KiwoomRestClient(BrokerClient):
             f_3d = sum(_safe_signed_float(r.get("frgnr_invsr")) for r in top_rows)
             i_3d = sum(_safe_signed_float(r.get("orgn")) for r in top_rows)
 
-            if f_3d > 0 and i_3d > 0:
-                flow_score = 0.8
-                tag = "동반 순매수"
-            elif f_3d < 0 and i_3d < 0:
-                flow_score = -0.8
-                tag = "동반 순매도"
-            elif (f_3d + i_3d) > 0:
-                flow_score = 0.35
-                tag = "순매수 우위"
-            elif (f_3d + i_3d) < 0:
-                flow_score = -0.35
-                tag = "순매도 우위"
-            else:
-                flow_score = 0.0
-                tag = "중립"
+            from app.market_intel.service import compute_investor_flow_score
+
+            flow_score, tag = compute_investor_flow_score(f_1d, i_1d, f_3d, i_3d)
 
             flow = InvestorFlow(
                 symbol=symbol,
@@ -633,7 +621,10 @@ class KiwoomRestClient(BrokerClient):
                 foreign_net_3d=round(f_3d, 0),
                 institution_net_3d=round(i_3d, 0),
                 flow_score=flow_score,
-                summary=f"외국인 3일 {f_3d:+,.0f} / 기관 3일 {i_3d:+,.0f} ({tag})",
+                summary=(
+                    f"외국인 1일 {f_1d:+,.0f}(3일 {f_3d:+,.0f}) / "
+                    f"기관 1일 {i_1d:+,.0f}(3일 {i_3d:+,.0f}) ({tag})"
+                ),
             )
             self._flow_cache[symbol] = (time.monotonic(), flow)
             return flow

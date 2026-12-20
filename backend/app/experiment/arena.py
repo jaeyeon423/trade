@@ -129,26 +129,26 @@ def build_default_5arm_preset(
     arena_id: str = "mock-30d",
     execution_mode: Literal["kiwoom_mock", "hybrid_local"] = "hybrid_local",
 ) -> tuple[ArenaConfig, dict[str, ExperimentConfig]]:
-    """Build the 500M KRW 5-arm arena preset (100M KRW per strategy arm)."""
+    """Build the 500M KRW orthogonal 5-arm arena preset (100M KRW per strategy arm)."""
     per_arm = round(total_capital / 5.0, 2)
     std_max_order = round(per_arm * 0.35, 2)
-    def_max_order = round(per_arm * 0.25, 2)
 
     arms = [
         ArenaArmDefinition(
             arm_id="adaptive_news",
             label="균형 자율학습",
             description=(
-                "뉴스·수급·매크로·20일추세 4팩터 균형 + 매일 사후평가 기반 가중치 자동 보정"
+                "뉴스·1일/3일 수급·매크로·추세 4팩터 균형 + 5거래일 롤링 주간 통계 보정"
             ),
             initial_capital=per_arm,
             is_primary=True,
         ),
         ArenaArmDefinition(
-            arm_id="defensive_flow",
-            label="방어 수급중시",
+            arm_id="mean_reversion",
+            label="과매도 역추세",
             description=(
-                "외국인·기관 수급과 글로벌 매크로 비중 강화 · 엄격한 손절과 보수적 비중 제한"
+                "RSI(7) 과매도(35) 반등 매수 · 과매수(68) 익절 · "
+                "글로벌 RISK_OFF/개별악재만 차단하는 역추세 전략"
             ),
             initial_capital=per_arm,
         ),
@@ -156,7 +156,7 @@ def build_default_5arm_preset(
             arm_id="intraday_flat",
             label="당일청산 (무이월)",
             description=(
-                "장중 선별 진입(13:30 마감) 후 15:05 KST 전량 청산하여 밤사이 갭 리스크 차단"
+                "균형 자율학습과 동일 기준 진입(13:30 마감) 후 15:05 KST 전량 청산 A/B 대조군"
             ),
             initial_capital=per_arm,
         ),
@@ -184,12 +184,12 @@ def build_default_5arm_preset(
             start_date=start_date,
             end_date=end_date,
             strategy=StrategyName.NEWS_CATALYST,
-            news_weight=0.40,
+            news_weight=0.35,
             flow_weight=0.25,
             global_weight=0.20,
-            price_weight=0.15,
-            news_buy_threshold=0.20,
-            news_sell_threshold=-0.20,
+            price_weight=0.20,
+            news_buy_threshold=0.18,
+            news_sell_threshold=-0.18,
             stop_loss_atr_mult=2.0,
             trailing_stop_atr_mult=2.5,
             target_volatility_pct=45.0,
@@ -197,28 +197,31 @@ def build_default_5arm_preset(
             max_single_order_krw=std_max_order,
             caution_size_multiplier=0.75,
             allow_scale_in=True,
+            max_intraday_chase_pct=1.5,
+            calibration_interval_days=5,
+            calibration_window_days=5,
             auto_tune=True,
             execution_mode=execution_mode,
             local_initial_cash=per_arm,
             eod_flatten=False,
         ),
-        "defensive_flow": ExperimentConfig(
-            experiment_id=f"{arena_id}-defensive_flow",
+        "mean_reversion": ExperimentConfig(
+            experiment_id=f"{arena_id}-mean_reversion",
             start_date=start_date,
             end_date=end_date,
-            strategy=StrategyName.NEWS_CATALYST,
-            news_weight=0.25,
-            flow_weight=0.35,
-            global_weight=0.28,
-            price_weight=0.12,
-            news_buy_threshold=0.26,
-            news_sell_threshold=-0.16,
-            stop_loss_atr_mult=1.5,
-            trailing_stop_atr_mult=2.0,
-            target_volatility_pct=30.0,
-            per_symbol_max_weight_pct=18.0,
-            max_single_order_krw=def_max_order,
-            caution_size_multiplier=0.50,
+            strategy=StrategyName.RSI_MEAN_REVERSION,
+            rsi_period=7,
+            rsi_oversold=35.0,
+            rsi_overbought=68.0,
+            use_regime_filter=False,
+            use_global_intel=True,
+            use_investor_flow=False,
+            stop_loss_atr_mult=1.8,
+            trailing_stop_atr_mult=2.2,
+            target_volatility_pct=40.0,
+            per_symbol_max_weight_pct=25.0,
+            max_single_order_krw=std_max_order,
+            caution_size_multiplier=0.70,
             allow_scale_in=False,
             auto_tune=False,
             execution_mode=execution_mode,
@@ -230,11 +233,11 @@ def build_default_5arm_preset(
             start_date=start_date,
             end_date=end_date,
             strategy=StrategyName.NEWS_CATALYST,
-            news_weight=0.38,
-            flow_weight=0.27,
+            news_weight=0.35,
+            flow_weight=0.25,
             global_weight=0.20,
-            price_weight=0.15,
-            news_buy_threshold=0.22,
+            price_weight=0.20,
+            news_buy_threshold=0.18,
             news_sell_threshold=-0.18,
             stop_loss_atr_mult=1.6,
             trailing_stop_atr_mult=2.0,
@@ -243,6 +246,7 @@ def build_default_5arm_preset(
             max_single_order_krw=std_max_order,
             caution_size_multiplier=0.75,
             allow_scale_in=False,
+            max_intraday_chase_pct=1.5,
             auto_tune=False,
             execution_mode=execution_mode,
             local_initial_cash=per_arm,
@@ -316,12 +320,18 @@ def _summarize_arm_params(cfg: ExperimentConfig) -> str:
     if cfg.strategy == StrategyName.NEWS_CATALYST:
         cutoff_txt = f" · {cfg.eod_entry_cutoff_hhmm} 진입마감" if cfg.eod_entry_cutoff_hhmm else ""
         flat_txt = f"{cutoff_txt} · {cfg.eod_flatten_hhmm} 청산" if cfg.eod_flatten else ""
-        tune_txt = " · 자율보정" if cfg.auto_tune else ""
+        tune_txt = f" · {cfg.calibration_interval_days}일 롤링보정" if cfg.auto_tune else ""
         return (
             f"뉴스 {round(cfg.news_weight * 100)} / 수급 {round(cfg.flow_weight * 100)} / "
             f"매크로 {round(cfg.global_weight * 100)} / 추세 {round(cfg.price_weight * 100)}% | "
             f"문턱 +{cfg.news_buy_threshold:.2f} · "
             f"ATR {cfg.stop_loss_atr_mult}x{flat_txt}{tune_txt}"
+        )
+    if cfg.strategy == StrategyName.RSI_MEAN_REVERSION:
+        intel_note = " · RISK_OFF/악재필터 ON" if cfg.use_global_intel else " · 매크로필터 OFF"
+        return (
+            f"RSI({cfg.rsi_period}) 과매도 {cfg.rsi_oversold:.0f} / "
+            f"과매수 {cfg.rsi_overbought:.0f} · ATR {cfg.stop_loss_atr_mult}x{intel_note}"
         )
     intel_txt = "" if cfg.use_global_intel else " · 매크로필터 OFF"
     if cfg.strategy == StrategyName.VOLATILITY_BREAKOUT:
@@ -785,7 +795,12 @@ class ArenaExperimentManager:
                     px = float(sym_df["close"].iloc[-1])
             if base_p > 0 and px > 0:
                 bm_returns.append((px / base_p - 1.0) * 100.0)
-        bm_cum_raw = sum(bm_returns) / len(bm_returns) if bm_returns else 0.0
+        if bm_returns:
+            bm_cum_raw = sum(bm_returns) / len(bm_returns)
+        elif arena_state.daily_snapshots:
+            bm_cum_raw = arena_state.daily_snapshots[-1].benchmark_cum_return_pct
+        else:
+            bm_cum_raw = 0.0
         benchmark_cum_pct = round(bm_cum_raw, 2)
 
         arm_reports: list[ArenaArmReport] = []

@@ -863,7 +863,9 @@ async def test_intraday_chase_guard_default_blocks_1_96_pct_spike(tmp_path: Path
         base_dir=tmp_path / "marginal",
         broker=broker1,
         intel_service=_ControlledIntel(0.35),
-        report_store=ReportBlobStore(settings, local_dir=tmp_path / "marginal", cloud_enabled=False),
+        report_store=ReportBlobStore(
+            settings, local_dir=tmp_path / "marginal", cloud_enabled=False
+        ),
     )
     mgr1.save_config(cfg)
     st1 = mgr1.load_state()

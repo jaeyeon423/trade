@@ -254,6 +254,8 @@ async def build_terminal_summary(
     realized_pnl = ledger.realized_pnl if ledger is not None else 0.0
     fees_paid = ledger.total_fees_paid if ledger is not None else 0.0
 
+    from app.experiment.arena import _summarize_arm_params
+
     sep = st.dim("=" * 78)
     sub_sep = st.dim("-" * 78)
     lines: list[str] = [
@@ -261,13 +263,7 @@ async def build_terminal_summary(
         f"{st.bold(st.cyan(f'[{config.experiment_id}] 모의투자 매수/매도 · 수익률 현황'))}  "
         f"{st.bold(f'Day {day_num}/30')}  ({now.strftime('%Y-%m-%d %H:%M:%S KST')})",
         f"계좌: {mode_label} | 시세: {quote_mode}",
-        (
-            f"전략: {config.strategy.value} "
-            f"(뉴스 {round(config.news_weight * 100)}% / 수급 {round(config.flow_weight * 100)}% / "
-            f"매크로 {round(config.global_weight * 100)}% / "
-            f"단기 {round(config.price_weight * 100)}% | "
-            f"매수문턱 +{config.news_buy_threshold:.2f})"
-        ),
+        f"전략: {config.strategy.value} ({_summarize_arm_params(config)})",
         sep,
         st.bold("1. 계좌 · 수익률 요약"),
         (

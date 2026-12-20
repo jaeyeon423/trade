@@ -465,7 +465,7 @@ async def test_arena_mean_reversion_arm_buys_oversold_recovery_and_respects_risk
             c_list[i] = c_list[i].model_copy(
                 update={"open": px, "high": px * 1.005, "low": px * 0.995, "close": px}
             )
-        rebound_px = round(c_list[-2].close * 1.03, 0)
+        rebound_px = round(c_list[-2].close * 1.05, 0)
         c_list[-1] = Candle(
             date=c_list[-1].date,
             open=c_list[-2].close,

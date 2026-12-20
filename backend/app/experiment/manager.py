@@ -685,7 +685,7 @@ class MockExperimentManager:
                             base_px = float(df["close"].iloc[-2])
                         if base_px > 0:
                             chase_pct = (ref_price / base_px - 1.0) * 100.0
-                            conviction_thr = config.news_buy_threshold + 0.08
+                            conviction_thr = config.news_buy_threshold + 0.12
                             if (
                                 chase_pct >= config.max_intraday_chase_pct
                                 and live_score < conviction_thr
@@ -1161,11 +1161,11 @@ class MockExperimentManager:
                 evidence_overfit_risk=str(cur_wf.get("overfit_risk", "MODERATE")),
             )
 
-        # Rule 2 (News-First Adaptive Tuning): apply EOD post-mortem calibration + regime guards
+        # Rule 2 (News-First Rolling Calibration): apply pooled post-mortem updates only;
+        # transient daily macro regimes are enforced dynamically at runtime (not persisted).
         if config.strategy == StrategyName.NEWS_CATALYST:
             cur_oos_sharpe = float(cur_wf.get("avg_oos_sharpe", 0.0))
             cur_risk = str(cur_wf.get("overfit_risk", "MODERATE"))
-            orig_thr = config.news_buy_threshold
             if post_mortem_updates:
                 for key in (
                     "news_weight",
@@ -1182,54 +1182,6 @@ class MockExperimentManager:
                             setattr(config, key, new_v)
                             changes[key] = {"from": old_v, "to": new_v}
 
-            if intel_regime == "RISK_OFF" or (
-                intel_regime == "CAUTION" and intel_combined_score <= -0.20
-            ):
-                new_thr = max(
-                    config.news_buy_threshold,
-                    min(0.24, round(config.news_buy_threshold + 0.02, 2)),
-                )
-                new_sl = min(config.stop_loss_atr_mult, 1.8)
-                if new_thr != config.news_buy_threshold:
-                    config.news_buy_threshold = new_thr
-                    if new_thr != orig_thr:
-                        changes["news_buy_threshold"] = {"from": orig_thr, "to": new_thr}
-                    else:
-                        changes.pop("news_buy_threshold", None)
-                if new_sl != config.stop_loss_atr_mult:
-                    changes["stop_loss_atr_mult"] = {
-                        "from": config.stop_loss_atr_mult,
-                        "to": new_sl,
-                    }
-                    config.stop_loss_atr_mult = new_sl
-            elif (
-                intel_regime in {"NEUTRAL", "RISK_ON"}
-                and daily_return_pct >= 0.0
-                and (
-                    config.news_buy_threshold > (0.20 if intel_regime == "RISK_ON" else 0.22)
-                    or config.stop_loss_atr_mult < 2.0
-                )
-            ):
-                floor_thr = 0.20 if intel_regime == "RISK_ON" else 0.22
-                new_thr = max(floor_thr, round(config.news_buy_threshold - 0.02, 2))
-                new_sl = (
-                    min(2.0, round(config.stop_loss_atr_mult + 0.1, 2))
-                    if config.stop_loss_atr_mult < 2.0
-                    else config.stop_loss_atr_mult
-                )
-                if new_thr != config.news_buy_threshold:
-                    config.news_buy_threshold = new_thr
-                    if new_thr != orig_thr:
-                        changes["news_buy_threshold"] = {"from": orig_thr, "to": new_thr}
-                    else:
-                        changes.pop("news_buy_threshold", None)
-                if new_sl != config.stop_loss_atr_mult:
-                    changes["stop_loss_atr_mult"] = {
-                        "from": config.stop_loss_atr_mult,
-                        "to": new_sl,
-                    }
-                    config.stop_loss_atr_mult = new_sl
-
             if changes:
                 pm_note = ""
                 if post_mortem is not None:
@@ -1239,8 +1191,9 @@ class MockExperimentManager:
                         else ""
                     )
                     pm_note = (
-                        f"당일 사후평가 등급 {post_mortem.overall_grade} "
-                        f"(적중률 {post_mortem.hit_rate_pct:.1f}%{spread_txt}) 및 "
+                        f"최근 {config.calibration_window_days}일 롤링 사후평가 "
+                        f"(당일 등급 {post_mortem.overall_grade}, "
+                        f"적중률 {post_mortem.hit_rate_pct:.1f}%{spread_txt}) 기반 "
                     )
                 return TuningRecord(
                     date=today,
@@ -1249,8 +1202,7 @@ class MockExperimentManager:
                     new_strategy=config.strategy,
                     changes=changes,
                     reason=(
-                        f"{pm_note}매크로({intel_regime}, {intel_combined_score:+.2f})를 반영해 "
-                        f"익일 팩터 가중치·진입 기준을 자동 보정했습니다."
+                        f"{pm_note}팩터 가중치·진입 기준을 주간 통계 보정했습니다."
                     ),
                     evidence_oos_sharpe=cur_oos_sharpe,
                     evidence_overfit_risk=cur_risk,
@@ -1268,9 +1220,9 @@ class MockExperimentManager:
                 previous_strategy=prev_strategy,
                 new_strategy=config.strategy,
                 reason=(
-                    f"최신 뉴스·수급 주도형(`news_catalyst`) 유지{pm_keep_note} · 실시간 뉴스/수급 "
-                    f"({intel_regime}, {intel_combined_score:+.2f}) 및 최근 "
-                    f"{config.learning_window_days}일 단기 추세 점검 완료."
+                    f"최신 뉴스·수급 주도형(`news_catalyst`) 파라미터 유지{pm_keep_note} · "
+                    f"일별 매크로({intel_regime}, {intel_combined_score:+.2f})는 런타임 필터로 "
+                    f"실시간 반영하고 {config.calibration_interval_days}거래일 단위로만 통계 보정."
                 ),
                 evidence_oos_sharpe=cur_oos_sharpe,
                 evidence_overfit_risk=cur_risk,
@@ -1575,6 +1527,8 @@ class MockExperimentManager:
                 intel_eod=intel,
                 flows_eod=flows,
                 evaluations_eod=evaluations_eod,
+                historical_post_mortems=state.post_mortems,
+                last_calibration_date=state.last_calibration_date,
             )
 
             tuning = self._apply_guarded_tuning(
@@ -1593,6 +1547,8 @@ class MockExperimentManager:
                 post_mortem=post_mortem,
                 post_mortem_updates=pm_param_updates,
             )
+            if tuning.action == "TUNE_PARAMS" and pm_param_updates:
+                state.last_calibration_date = today
 
             trades_today = sum(
                 1
@@ -2445,6 +2401,15 @@ class MockExperimentManager:
             (
                 f"리스크 방어: ATR 손절 {round(eff_sl_mult, 2)}x / "
                 f"트레일링 {eff_ts}x (외국인·기관 동반 순매도·대형 악재 뉴스 시 매수 차단)"
+            ),
+            (
+                f"추격 방지 · 보정 주기: 장전가 대비 +{config.max_intraday_chase_pct:.1f}% 이상 "
+                f"급등 추격 차단 (확신 +{config.news_buy_threshold + 0.12:.2f} 이상 예외)"
+                + (
+                    f" · {config.calibration_interval_days}거래일 롤링 주간 보정"
+                    if config.auto_tune
+                    else " · 고정 대조군"
+                )
             ),
             (
                 "실행 안전장치: 하이브리드 모의체결 (키움 실시간 시세·수급 + 로컬 원장) "

@@ -28,6 +28,13 @@ _FACTOR_BOUNDS: dict[str, tuple[float, float]] = {
     "price": (0.08, 0.30),
 }
 
+_FACTOR_PRIOR: dict[str, float] = {
+    "news": 0.35,
+    "flow": 0.25,
+    "global": 0.20,
+    "price": 0.20,
+}
+
 _FACTOR_LABELS: dict[str, str] = {
     "news": "종목 뉴스",
     "flow": "외국인·기관 수급",
@@ -247,7 +254,7 @@ def _rebalance_factor_weights(
     deltas: dict[str, float],
     alignments: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Adjust 4 factor weights within bounds while preserving penalized/rewarded shifts."""
+    """Adjust 4 factor weights within bounds without rewarding negative-alignment factors."""
     target = {
         key: round(_clamp(current[key] + deltas.get(key, 0.0), *_FACTOR_BOUNDS[key]), 2)
         for key in _FACTOR_BOUNDS
@@ -257,62 +264,152 @@ def _rebalance_factor_weights(
     diff = round(1.0 - sum(target.values()), 2)
     if diff > 0:
         steps = int(round(diff / 0.01))
-        eligible = [
-            k
-            for k in _FACTOR_BOUNDS
-            if deltas.get(k, 0.0) >= 0 and target[k] < _FACTOR_BOUNDS[k][1]
-        ]
-        if not eligible:
-            eligible = [k for k in _FACTOR_BOUNDS if target[k] < _FACTOR_BOUNDS[k][1]]
-        eligible.sort(
-            key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), target[k]),
-            reverse=True,
-        )
-        cursor = 0
         for _ in range(steps):
-            moved = False
-            for offset in range(len(eligible)):
-                key = eligible[(cursor + offset) % len(eligible)]
-                hi = _FACTOR_BOUNDS[key][1]
-                if round(target[key] + 0.01, 2) <= hi:
-                    target[key] = round(target[key] + 0.01, 2)
-                    cursor = (cursor + offset + 1) % len(eligible)
-                    moved = True
-                    break
-            if not moved:
-                for key in _FACTOR_BOUNDS:
-                    hi = _FACTOR_BOUNDS[key][1]
-                    if round(target[key] + 0.01, 2) <= hi:
-                        target[key] = round(target[key] + 0.01, 2)
-                        break
+            # Tier 1: non-penalized positive-alignment winners
+            tier1 = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if deltas.get(k, 0.0) >= 0
+                    and align_map.get(k, 0.0) > 0.0
+                    and round(target[k] + 0.01, 2) <= _FACTOR_BOUNDS[k][1]
+                ],
+                key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]),
+                reverse=True,
+            )
+            if tier1:
+                chosen = tier1[0]
+                target[chosen] = round(target[chosen] + 0.01, 2)
+                continue
+
+            # Tier 2a: non-penalized factors below prior (mean-reversion toward balanced prior)
+            tier2a = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if deltas.get(k, 0.0) >= 0
+                    and round(target[k] + 0.01, 2)
+                    <= min(_FACTOR_BOUNDS[k][1], _FACTOR_PRIOR[k])
+                ],
+                key=lambda k: (_FACTOR_PRIOR[k] - target[k], align_map.get(k, 0.0)),
+                reverse=True,
+            )
+            if tier2a:
+                chosen = tier2a[0]
+                target[chosen] = round(target[chosen] + 0.01, 2)
+                continue
+
+            # Tier 2b: any factor below prior (mean-reversion instead of inflating overweight)
+            tier2b = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if round(target[k] + 0.01, 2)
+                    <= min(_FACTOR_BOUNDS[k][1], _FACTOR_PRIOR[k])
+                ],
+                key=lambda k: (_FACTOR_PRIOR[k] - target[k], align_map.get(k, 0.0)),
+                reverse=True,
+            )
+            if tier2b:
+                chosen = tier2b[0]
+                target[chosen] = round(target[chosen] + 0.01, 2)
+                continue
+
+            # Tier 3: last-resort fallback to guarantee exact sum == 1.00
+            tier3 = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if round(target[k] + 0.01, 2) <= _FACTOR_BOUNDS[k][1]
+                ],
+                key=lambda k: (align_map.get(k, 0.0), _FACTOR_PRIOR[k] - target[k]),
+                reverse=True,
+            )
+            if tier3:
+                chosen = tier3[0]
+                target[chosen] = round(target[chosen] + 0.01, 2)
     elif diff < 0:
         steps = int(round(abs(diff) / 0.01))
-        eligible = [
-            k
-            for k in _FACTOR_BOUNDS
-            if deltas.get(k, 0.0) <= 0 and target[k] > _FACTOR_BOUNDS[k][0]
-        ]
-        if not eligible:
-            eligible = [k for k in _FACTOR_BOUNDS if target[k] > _FACTOR_BOUNDS[k][0]]
-        eligible.sort(key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]))
-        cursor = 0
+        cursor_by_tier: dict[str, int] = {"non_pos": 0, "fallback_neg": 0, "any_neg": 0}
         for _ in range(steps):
-            moved = False
-            for offset in range(len(eligible)):
-                key = eligible[(cursor + offset) % len(eligible)]
-                lo = _FACTOR_BOUNDS[key][0]
-                if round(target[key] - 0.01, 2) >= lo:
-                    target[key] = round(target[key] - 0.01, 2)
-                    cursor = (cursor + offset + 1) % len(eligible)
-                    moved = True
-                    break
-            if not moved:
-                for key in _FACTOR_BOUNDS:
-                    lo = _FACTOR_BOUNDS[key][0]
-                    if round(target[key] - 0.01, 2) >= lo:
-                        target[key] = round(target[key] - 0.01, 2)
-                        break
+            non_pos = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if deltas.get(k, 0.0) <= 0
+                    and align_map.get(k, 0.0) <= 0.05
+                    and round(target[k] - 0.01, 2) >= _FACTOR_BOUNDS[k][0]
+                ],
+                key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]),
+            )
+            if non_pos:
+                idx = cursor_by_tier["non_pos"] % len(non_pos)
+                chosen = non_pos[idx]
+                target[chosen] = round(target[chosen] - 0.01, 2)
+                cursor_by_tier["non_pos"] += 1
+                continue
+            fallback_neg = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if deltas.get(k, 0.0) <= 0
+                    and round(target[k] - 0.01, 2) >= _FACTOR_BOUNDS[k][0]
+                ],
+                key=lambda k: (align_map.get(k, 0.0), deltas.get(k, 0.0), -target[k]),
+            )
+            if fallback_neg:
+                idx = cursor_by_tier["fallback_neg"] % len(fallback_neg)
+                chosen = fallback_neg[idx]
+                target[chosen] = round(target[chosen] - 0.01, 2)
+                cursor_by_tier["fallback_neg"] += 1
+                continue
+            any_neg = sorted(
+                [
+                    k
+                    for k in _FACTOR_BOUNDS
+                    if round(target[k] - 0.01, 2) >= _FACTOR_BOUNDS[k][0]
+                ],
+                key=lambda k: (align_map.get(k, 0.0), -target[k]),
+            )
+            if any_neg:
+                idx = cursor_by_tier["any_neg"] % len(any_neg)
+                chosen = any_neg[idx]
+                target[chosen] = round(target[chosen] - 0.01, 2)
+                cursor_by_tier["any_neg"] += 1
     return target
+
+
+def _compute_factor_stats(reviews: list[StockPostMortem]) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for factor_key in ("news", "flow", "global", "price"):
+        samples: list[tuple[float, float]] = []
+        for rev in reviews:
+            sc = getattr(rev, f"{factor_key}_score")
+            if sc is not None and abs(float(sc)) >= 0.05:
+                samples.append((float(sc), rev.intraday_return_pct))
+
+        if samples:
+            alignment = round(
+                sum(sc * _clamp(ret / 3.0, -1.0, 1.0) for sc, ret in samples) / len(samples),
+                3,
+            )
+            dir_samples = [(sc, ret) for sc, ret in samples if abs(ret) >= 0.3]
+            if dir_samples:
+                dir_hits = sum(1 for sc, ret in dir_samples if sc * ret > 0)
+                dir_hit_rate = round(dir_hits / len(dir_samples) * 100.0, 1)
+            else:
+                dir_hit_rate = 50.0
+        else:
+            alignment = 0.0
+            dir_hit_rate = 0.0
+
+        stats[factor_key] = {
+            "alignment": alignment,
+            "dir_hit_rate": dir_hit_rate,
+            "sample_count": len(samples),
+            "delta": 0.0,
+        }
+    return stats
 
 
 def evaluate_daily_post_mortem(
@@ -327,6 +424,8 @@ def evaluate_daily_post_mortem(
     intel_eod: GlobalIntelSnapshot,
     flows_eod: dict[str, InvestorFlow],
     evaluations_eod: list[SymbolEvaluationSummary],
+    historical_post_mortems: list[DailyPostMortem] | None = None,
+    last_calibration_date: str | None = None,
 ) -> tuple[DailyPostMortem, dict[str, dict[str, Any]], dict[str, float]]:
     """Grade today's strategy against closing prices and calibrate tomorrow's parameters."""
     plan_by_sym: dict[str, PreMarketStockPlan] = {}
@@ -511,86 +610,112 @@ def evaluate_daily_post_mortem(
         "price": round(config.price_weight, 2),
     }
 
-    factor_stats: dict[str, dict[str, Any]] = {}
-    raw_deltas: dict[str, float] = {}
-    for factor_key in ("news", "flow", "global", "price"):
-        samples: list[tuple[float, float]] = []
-        for rev in stock_reviews:
-            sc = getattr(rev, f"{factor_key}_score")
-            if sc is not None and abs(float(sc)) >= 0.05:
-                samples.append((float(sc), rev.intraday_return_pct))
+    prior_pms = [pm for pm in (historical_post_mortems or []) if pm.date < today]
+    prior_pms.sort(key=lambda pm: pm.date)
+    sessions_since_cal = (
+        sum(
+            1
+            for pm in prior_pms
+            if last_calibration_date is None or pm.date > last_calibration_date
+        )
+        + 1
+    )
+    interval = max(1, int(config.calibration_interval_days))
+    window = max(1, int(config.calibration_window_days))
+    calibration_due = sessions_since_cal >= interval
+    window_pms = prior_pms[-(window - 1) :] if window > 1 else []
+    rolling_reviews: list[StockPostMortem] = [
+        rev for pm in window_pms for rev in pm.stock_reviews
+    ] + list(stock_reviews)
+    rolling_days_count = len(window_pms) + 1
 
-        if samples:
-            alignment = round(
-                sum(sc * _clamp(ret / 3.0, -1.0, 1.0) for sc, ret in samples) / len(samples),
-                3,
-            )
-            dir_samples = [(sc, ret) for sc, ret in samples if abs(ret) >= 0.3]
-            if dir_samples:
-                dir_hits = sum(1 for sc, ret in dir_samples if sc * ret > 0)
-                dir_hit_rate = round(dir_hits / len(dir_samples) * 100.0, 1)
-            else:
-                dir_hit_rate = 50.0
-        else:
-            alignment = 0.0
-            dir_hit_rate = 0.0
-
-        delta = 0.0
-        if len(samples) >= 2:
-            if alignment >= 0.20:
-                delta = 0.03
-            elif alignment >= 0.08:
-                delta = 0.02
-            elif alignment <= -0.20:
-                delta = -0.03
-            elif alignment <= -0.08:
-                delta = -0.02
-
-        raw_deltas[factor_key] = delta
-        factor_stats[factor_key] = {
-            "alignment": alignment,
-            "dir_hit_rate": dir_hit_rate,
-            "sample_count": len(samples),
-            "delta": delta,
-        }
+    daily_factor_stats = _compute_factor_stats(stock_reviews)
+    rolling_factor_stats = (
+        _compute_factor_stats(rolling_reviews) if window > 1 else daily_factor_stats
+    )
+    stats_for_tuning = rolling_factor_stats if window > 1 else daily_factor_stats
+    min_samples = max(2, min(12, 3 * interval)) if interval > 1 else 2
 
     can_tune = (
         config.auto_tune
         and config.strategy == StrategyName.NEWS_CATALYST
         and len(stock_reviews) >= 4
     )
-    alignments_map = {fk: float(factor_stats[fk]["alignment"]) for fk in _FACTOR_CONFIG_KEYS}
+    raw_deltas: dict[str, float] = {}
+    for factor_key in ("news", "flow", "global", "price"):
+        stat = stats_for_tuning[factor_key]
+        alignment = float(stat["alignment"])
+        dir_hit_rate = float(stat["dir_hit_rate"])
+        delta = 0.0
+        if can_tune and calibration_due and int(stat["sample_count"]) >= min_samples:
+            if interval > 1:
+                if alignment >= 0.18 and dir_hit_rate >= 58.0:
+                    delta = 0.03
+                elif alignment >= 0.08 and dir_hit_rate >= 55.0:
+                    delta = 0.02
+                elif alignment <= -0.18 and dir_hit_rate <= 45.0:
+                    delta = -0.03
+                elif alignment <= -0.08 and dir_hit_rate < 48.0:
+                    delta = -0.02
+            else:
+                if alignment >= 0.20:
+                    delta = 0.03
+                elif alignment >= 0.08:
+                    delta = 0.02
+                elif alignment <= -0.20:
+                    delta = -0.03
+                elif alignment <= -0.08:
+                    delta = -0.02
+        raw_deltas[factor_key] = delta
+        stat["delta"] = delta
+
+    alignments_map = {fk: float(stats_for_tuning[fk]["alignment"]) for fk in _FACTOR_CONFIG_KEYS}
     next_weights = (
         _rebalance_factor_weights(current_weights, raw_deltas, alignments=alignments_map)
-        if can_tune
+        if (can_tune and calibration_due)
         else dict(current_weights)
+    )
+
+    display_stats = stats_for_tuning if (can_tune and calibration_due) else daily_factor_stats
+    diag_prefix = (
+        f"최근 {rolling_days_count}일 롤링 "
+        if (can_tune and calibration_due and window > 1)
+        else ""
+    )
+    wait_suffix = (
+        f" (표본 누적 {sessions_since_cal}/{interval}일 · 주간 보정 대기)"
+        if (can_tune and not calibration_due)
+        else ""
     )
 
     param_updates: dict[str, dict[str, Any]] = {}
     factor_diagnostics: list[FactorDiagnostic] = []
     for factor_key in ("news", "flow", "global", "price"):
-        stat = factor_stats[factor_key]
+        stat = display_stats[factor_key]
         old_w = current_weights[factor_key]
         new_w = next_weights[factor_key]
         if abs(new_w - old_w) >= 0.01:
             param_updates[_FACTOR_CONFIG_KEYS[factor_key]] = {"from": old_w, "to": new_w}
         if stat["sample_count"] == 0:
-            diag_txt = "유효 신호 표본 부족으로 가중치 유지"
+            diag_txt = f"유효 신호 표본 부족으로 가중치 유지{wait_suffix}"
         elif stat["alignment"] >= 0.08:
             diag_txt = (
-                f"예측 방향 일치 (정합도 {stat['alignment']:+.2f}, "
+                f"{diag_prefix}예측 방향 일치 (정합도 {stat['alignment']:+.2f}, "
                 f"적중률 {stat['dir_hit_rate']:.0f}%)"
                 + (f" → 비중 확대 ({old_w:.2f}→{new_w:.2f})" if new_w > old_w else "")
+                + wait_suffix
             )
         elif stat["alignment"] <= -0.08:
             diag_txt = (
-                f"예측 괴리 발생 (정합도 {stat['alignment']:+.2f}, "
+                f"{diag_prefix}예측 괴리 발생 (정합도 {stat['alignment']:+.2f}, "
                 f"적중률 {stat['dir_hit_rate']:.0f}%)"
                 + (f" → 비중 축소 ({old_w:.2f}→{new_w:.2f})" if new_w < old_w else "")
+                + wait_suffix
             )
         else:
             diag_txt = (
-                f"중립 유효성 (정합도 {stat['alignment']:+.2f}, 적중률 {stat['dir_hit_rate']:.0f}%)"
+                f"{diag_prefix}중립 유효성 (정합도 {stat['alignment']:+.2f}, "
+                f"적중률 {stat['dir_hit_rate']:.0f}%){wait_suffix}"
             )
         factor_diagnostics.append(
             FactorDiagnostic(
@@ -605,19 +730,36 @@ def evaluate_daily_post_mortem(
             )
         )
 
-    if can_tune:
-        if miss_losses >= 1 and (
-            (buy_avg is not None and buy_avg < -0.5)
-            or (exec_buy_avg is not None and exec_buy_avg < -0.5)
+    if can_tune and calibration_due:
+        r_miss_losses = sum(1 for r in rolling_reviews if r.verdict == "MISS_LOSS")
+        r_miss_opps = sum(1 for r in rolling_reviews if r.verdict == "MISS_OPPORTUNITY")
+        r_buy_rets = [
+            (r.trade_return_pct if r.trade_return_pct is not None else r.intraday_return_pct)
+            for r in rolling_reviews
+            if r.planned_category == "BUY_CANDIDATE" or r.trade_return_pct is not None
+        ]
+        r_buy_avg = (sum(r_buy_rets) / len(r_buy_rets)) if r_buy_rets else None
+        loss_gate = max(1, interval // 2)
+        opp_gate = max(2, interval)
+        max_loss_for_relax = 0 if interval <= 2 else 1
+        if (
+            r_miss_losses >= loss_gate
+            and r_buy_avg is not None
+            and r_buy_avg < -0.5
+            and (interval == 1 or r_miss_losses > r_miss_opps)
         ):
-            new_thr = min(0.32, round(config.news_buy_threshold + 0.02, 2))
+            new_thr = min(0.30, round(config.news_buy_threshold + 0.02, 2))
             if abs(new_thr - config.news_buy_threshold) >= 0.005:
                 param_updates["news_buy_threshold"] = {
                     "from": config.news_buy_threshold,
                     "to": new_thr,
                 }
-        elif miss_opps >= 2 and miss_losses == 0 and intel_eod.regime != "RISK_OFF":
-            new_thr = max(0.12, round(config.news_buy_threshold - 0.02, 2))
+        elif (
+            r_miss_opps >= opp_gate
+            and r_miss_losses <= max_loss_for_relax
+            and intel_eod.regime != "RISK_OFF"
+        ):
+            new_thr = max(0.14, round(config.news_buy_threshold - 0.02, 2))
             if abs(new_thr - config.news_buy_threshold) >= 0.005:
                 param_updates["news_buy_threshold"] = {
                     "from": config.news_buy_threshold,
@@ -671,6 +813,11 @@ def evaluate_daily_post_mortem(
         direction = "상향(보수화)" if thr_diff["to"] > thr_diff["from"] else "하향(진입 유연화)"
         tomorrow_reflections.append(
             f"매수 문턱 {direction}: +{thr_diff['from']:.2f} → +{thr_diff['to']:.2f}"
+        )
+    if can_tune and not calibration_due:
+        tomorrow_reflections.append(
+            f"주간 통계 보정 표본 누적 중 ({sessions_since_cal}/{interval}거래일) — "
+            "일별 노이즈 추종 방지를 위해 가중치·문턱 고정 유지"
         )
     for sym, pen in symbol_penalties.items():
         name = KOSPI8_NAME_MAP.get(sym, sym)

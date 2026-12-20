@@ -59,7 +59,9 @@ class ExperimentConfig(BaseModel):
     max_single_order_krw: float | None = Field(default=None, gt=0.0)
     caution_size_multiplier: float = Field(default=0.5, ge=0.25, le=1.0)
     allow_scale_in: bool = False
-    max_intraday_chase_pct: float = Field(default=2.0, ge=0.5, le=10.0)
+    max_intraday_chase_pct: float = Field(default=1.5, ge=0.5, le=10.0)
+    calibration_interval_days: int = Field(default=5, ge=1, le=20)
+    calibration_window_days: int = Field(default=5, ge=1, le=20)
     eod_flatten: bool = False
     eod_entry_cutoff_hhmm: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     eod_flatten_hhmm: str = Field(default="15:05", pattern=r"^\d{2}:\d{2}$")
@@ -194,6 +196,7 @@ class ExperimentState(BaseModel):
     benchmark_base_prices: dict[str, float] = Field(default_factory=dict)
     position_peaks: dict[str, float] = Field(default_factory=dict)
     last_strategy_switch_date: str | None = None
+    last_calibration_date: str | None = None
     latest_premarket_plan: PreMarketStrategyPlan | None = None
     executed_order_keys: list[str] = Field(default_factory=list)
     daily_snapshots: list[DailySnapshot] = Field(default_factory=list)

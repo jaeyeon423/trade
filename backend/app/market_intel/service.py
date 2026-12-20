@@ -528,6 +528,46 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+def compute_investor_flow_score(
+    foreign_net_1d: float,
+    institution_net_1d: float,
+    foreign_net_3d: float,
+    institution_net_3d: float,
+) -> tuple[float, str]:
+    """Blend 1-day flow inflection (60%) with 3-day persistence (40%) to reduce lag."""
+
+    def _dir(f: float, i: float) -> float:
+        if f > 0 and i > 0:
+            return 0.80
+        if f < 0 and i < 0:
+            return -0.80
+        if (f + i) > 0:
+            return 0.35
+        if (f + i) < 0:
+            return -0.35
+        return 0.0
+
+    score_1d = _dir(foreign_net_1d, institution_net_1d)
+    score_3d = _dir(foreign_net_3d, institution_net_3d)
+    blended = round(0.60 * score_1d + 0.40 * score_3d, 2)
+
+    if score_1d > 0 and score_3d < 0:
+        tag = "당일 수급 반전(매수 전환)"
+    elif score_1d < 0 and score_3d > 0:
+        tag = "당일 차익 매도 전환"
+    elif foreign_net_3d > 0 and institution_net_3d > 0:
+        tag = "동반 순매수"
+    elif foreign_net_3d < 0 and institution_net_3d < 0:
+        tag = "동반 순매도"
+    elif blended > 0:
+        tag = "순매수 우위"
+    elif blended < 0:
+        tag = "순매도 우위"
+    else:
+        tag = "중립"
+    return blended, tag
+
+
 def evaluate_symbol_intel(
     intel: GlobalIntelSnapshot,
     symbol: str,
@@ -585,6 +625,10 @@ def evaluate_symbol_intel(
         and flow.foreign_net_3d < 0
         and flow.institution_net_3d < 0
         and flow.foreign_net_1d < 0
+        and (
+            flow.institution_net_1d <= 0
+            or (flow.foreign_net_1d + flow.institution_net_1d) < 0
+        )
     ):
         if strong_rebound_override:
             rebound_flow_discount = True
@@ -741,7 +785,15 @@ class GlobalMarketIntelService:
         nq_1d = macro_map["^IXIC"].change_1d_pct if "^IXIC" in macro_map else 0.0
         sox_1d = macro_map["^SOX"].change_1d_pct if "^SOX" in macro_map else 0.0
         vix_px = macro_map["^VIX"].price if "^VIX" in macro_map else 18.0
+        vix_1d = macro_map["^VIX"].change_1d_pct if "^VIX" in macro_map else 0.0
         krw_1d = macro_map["KRW=X"].change_1d_pct if "KRW=X" in macro_map else 0.0
+
+        rebound_vol_relief = (
+            20.0 <= vix_px < 25.0
+            and combined >= 0.20
+            and (sox_1d >= 1.5 or nq_1d >= 0.8)
+            and vix_1d <= 2.0
+        )
 
         reasons: list[str] = []
         if nq_1d <= -2.0:
@@ -752,7 +804,7 @@ class GlobalMarketIntelService:
             reasons.append(f"SOX 반도체 1일 {sox_1d:+.2f}% 약세")
         if vix_px >= 28.0:
             reasons.append(f"VIX 공포지수 {vix_px:.1f} 급등")
-        elif vix_px >= 20.0:
+        elif vix_px >= 20.0 and not rebound_vol_relief:
             reasons.append(f"VIX 변동성 경계({vix_px:.1f})")
         if krw_1d >= 1.0:
             reasons.append(f"원/달러 환율 {krw_1d:+.2f}% 급등")
@@ -763,7 +815,12 @@ class GlobalMarketIntelService:
             regime: Literal["RISK_OFF", "CAUTION", "NEUTRAL", "RISK_ON"] = "RISK_OFF"
             buy_mult = 0.0
             tighten = True
-        elif combined <= -0.12 or vix_px >= 20.0 or sox_1d <= -2.0:
+        elif (
+            combined <= -0.12
+            or sox_1d <= -2.0
+            or vix_px >= 25.0
+            or (vix_px >= 20.0 and not rebound_vol_relief)
+        ):
             regime = "CAUTION"
             buy_mult = 0.5
             tighten = True

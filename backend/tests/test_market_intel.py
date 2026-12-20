@@ -725,7 +725,7 @@ async def test_vix_20_to_25_rebound_relief_classifies_neutral() -> None:
                     200, content=_yahoo_payload([1000.0, 1000.0 if bear else 1010.0])
                 )
             headline = (
-                "Stocks Fall Amid Fed Rate Hike Fears"
+                "Markets Trade Sideways Ahead of Jobs Data"
                 if bear
                 else "Chipmakers Rally Strongly on AI Boom Demand"
             )
