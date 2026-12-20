@@ -624,9 +624,8 @@ def evaluate_symbol_intel(
         flow is not None
         and flow.foreign_net_3d < 0
         and flow.institution_net_3d < 0
-        and flow.foreign_net_1d < 0
         and (
-            flow.institution_net_1d <= 0
+            (flow.foreign_net_1d < 0 and flow.institution_net_1d <= 0)
             or (flow.foreign_net_1d + flow.institution_net_1d) < 0
         )
     ):

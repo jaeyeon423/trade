@@ -299,7 +299,7 @@ def _rebalance_factor_weights(
                 target[chosen] = round(target[chosen] + 0.01, 2)
                 continue
 
-            # Tier 2b: any factor below prior (mean-reversion instead of inflating overweight)
+            # Tier 2b: any factor below prior (least-negative alignment first to mean-revert)
             tier2b = sorted(
                 [
                     k
@@ -307,7 +307,7 @@ def _rebalance_factor_weights(
                     if round(target[k] + 0.01, 2)
                     <= min(_FACTOR_BOUNDS[k][1], _FACTOR_PRIOR[k])
                 ],
-                key=lambda k: (_FACTOR_PRIOR[k] - target[k], align_map.get(k, 0.0)),
+                key=lambda k: (align_map.get(k, 0.0), _FACTOR_PRIOR[k] - target[k]),
                 reverse=True,
             )
             if tier2b:
@@ -610,8 +610,10 @@ def evaluate_daily_post_mortem(
         "price": round(config.price_weight, 2),
     }
 
-    prior_pms = [pm for pm in (historical_post_mortems or []) if pm.date < today]
-    prior_pms.sort(key=lambda pm: pm.date)
+    by_date = {
+        pm.date: pm for pm in (historical_post_mortems or []) if pm.date < today
+    }
+    prior_pms = [by_date[d] for d in sorted(by_date)]
     sessions_since_cal = (
         sum(
             1
@@ -634,7 +636,11 @@ def evaluate_daily_post_mortem(
         _compute_factor_stats(rolling_reviews) if window > 1 else daily_factor_stats
     )
     stats_for_tuning = rolling_factor_stats if window > 1 else daily_factor_stats
-    min_samples = max(2, min(12, 3 * interval)) if interval > 1 else 2
+    min_samples = (
+        max(2, min(12, 3 * interval))
+        if (interval > 1 and window > 1)
+        else 2
+    )
 
     can_tune = (
         config.auto_tune
@@ -694,7 +700,7 @@ def evaluate_daily_post_mortem(
         stat = display_stats[factor_key]
         old_w = current_weights[factor_key]
         new_w = next_weights[factor_key]
-        if abs(new_w - old_w) >= 0.01:
+        if abs(new_w - old_w) >= 0.005:
             param_updates[_FACTOR_CONFIG_KEYS[factor_key]] = {"from": old_w, "to": new_w}
         if stat["sample_count"] == 0:
             diag_txt = f"유효 신호 표본 부족으로 가중치 유지{wait_suffix}"
@@ -786,8 +792,13 @@ def evaluate_daily_post_mortem(
             root_causes.append(f"[{rev.name}] {rev.verdict_label}: {rev.mismatch_cause}")
     for diag in factor_diagnostics:
         if diag.sample_count >= 2 and diag.alignment_score <= -0.08:
+            scope_lbl = (
+                f"최근 {rolling_days_count}일 롤링 장세와"
+                if (can_tune and calibration_due and window > 1)
+                else "당일 장세와"
+            )
             root_causes.append(
-                f"[{diag.label}] 당일 장세와 역방향 괴리(정합도 {diag.alignment_score:+.2f}, "
+                f"[{diag.label}] {scope_lbl} 역방향 괴리(정합도 {diag.alignment_score:+.2f}, "
                 f"적중률 {diag.directional_hit_rate_pct:.0f}%)"
             )
     if not root_causes:

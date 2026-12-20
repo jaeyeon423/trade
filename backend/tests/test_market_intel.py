@@ -703,6 +703,21 @@ async def test_investor_flow_score_blends_1d_inflection_and_3d_persistence() -> 
     dec = evaluate_symbol_intel(neutral_intel, "000660", flow=inst_override_flow)
     assert dec.allow_buy is True
 
+    # Symmetric check: 3d dual sell + 1d net negative (even if foreign slightly positive)
+    # MUST still block buy when inst dumps harder than foreign buys.
+    net_neg_flow = InvestorFlow(
+        symbol="000660",
+        date="2026-12-18",
+        foreign_net_1d=50_000,
+        institution_net_1d=-100_000,
+        foreign_net_3d=-100_000,
+        institution_net_3d=-100_000,
+        flow_score=-0.53,
+        summary="1일 순매도 우위",
+    )
+    dec_neg = evaluate_symbol_intel(neutral_intel, "000660", flow=net_neg_flow)
+    assert dec_neg.allow_buy is False
+
 
 async def test_vix_20_to_25_rebound_relief_classifies_neutral() -> None:
     def _build_handler(vix_prev: float, vix_cur: float, sox_pct: float, nq_pct: float, bear: bool):

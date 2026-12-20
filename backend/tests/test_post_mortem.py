@@ -922,3 +922,111 @@ def test_post_mortem_holds_parameters_during_5_day_window_and_calibrates_on_day_
     assert sum(next_w.values()) == pytest.approx(1.00, abs=1e-6)
     assert next_w["news"] > cfg.news_weight
     assert next_w["flow"] < cfg.flow_weight
+
+
+def test_post_mortem_param_updates_sum_to_one_across_ieee754_01_boundaries() -> None:
+    from app.experiment.models import DailyPostMortem, StockPostMortem
+
+    # Exact reviewer repro: 0.35 / 0.25 / 0.20 / 0.20 with 0.01 boundary moves
+    # (abs(0.21 - 0.20) == 0.009999999999999981 < 0.01 in IEEE-754 float).
+    cfg = ExperimentConfig(
+        start_date="2026-12-14",
+        end_date="2027-01-13",
+        symbols=["005930", "000660", "035420", "068270"],
+        news_weight=0.35,
+        flow_weight=0.25,
+        global_weight=0.20,
+        price_weight=0.20,
+        calibration_interval_days=1,
+        calibration_window_days=1,
+    )
+    # Construct duplicate historical dates to also verify deduplication
+    dup_pm = DailyPostMortem(
+        date="2026-12-17",
+        day_number=4,
+        overall_grade="B",
+        verdict_summary="dup",
+        hit_rate_pct=60.0,
+        stock_reviews=[
+            StockPostMortem(
+                symbol="005930",
+                name="삼성전자",
+                planned_category="WATCH",
+                executed_action="HOLD",
+                planned_price=100_000.0,
+                close_price=101_000.0,
+                intraday_return_pct=1.0,
+                verdict="NEUTRAL",
+                verdict_label="관망",
+                expected_composite=0.0,
+                news_score=0.5,
+                flow_score=0.5,
+                global_score=0.5,
+                price_score=0.5,
+                mismatch_cause="ok",
+            )
+        ],
+    )
+    plan = PreMarketStrategyPlan(
+        date="2026-12-18",
+        market_stance="SELECTIVE_BUY",
+        stance_label="테스트",
+        headline_summary="테스트",
+        buy_candidates=[
+            PreMarketStockPlan(
+                symbol=sym,
+                name=sym,
+                current_price=100_000.0,
+                category="BUY_CANDIDATE",
+                composite_score=0.30,
+                news_score=0.50,
+                flow_score=0.50,
+                global_score=0.50,
+                price_score=0.50,
+                atr_stop_price=95_000.0,
+                rationale="ok",
+            )
+            for sym in ("005930", "000660", "035420", "068270")
+        ],
+    )
+    pm, updates, _ = evaluate_daily_post_mortem(
+        today="2026-12-18",
+        day_number=5,
+        config=cfg,
+        premarket_plan=plan,
+        today_logs=[],
+        ref_prices={sym: 103_000.0 for sym in cfg.symbols},
+        frames={sym: pd.DataFrame() for sym in cfg.symbols},
+        intel_eod=GlobalIntelSnapshot(fetched_at="2026-12-18T06:45:00Z", regime="NEUTRAL"),
+        flows_eod={},
+        evaluations_eod=[],
+        historical_post_mortems=[dup_pm, dup_pm],
+    )
+    merged = {
+        "news_weight": cfg.news_weight,
+        "flow_weight": cfg.flow_weight,
+        "global_weight": cfg.global_weight,
+        "price_weight": cfg.price_weight,
+    }
+    for k, diff in updates.items():
+        if k in merged:
+            merged[k] = float(diff["to"])
+    assert sum(merged.values()) == pytest.approx(1.00, abs=1e-6)
+    assert sum(fd.next_weight for fd in pm.factor_diagnostics) == pytest.approx(1.00, abs=1e-6)
+
+
+def test_rebalance_tier2b_prefers_least_negative_alignment_below_prior() -> None:
+    from app.experiment.post_mortem import _rebalance_factor_weights
+
+    res = _rebalance_factor_weights(
+        current={"news": 0.25, "flow": 0.35, "global": 0.20, "price": 0.20},
+        deltas={"news": -0.03, "flow": -0.02, "global": -0.02, "price": -0.02},
+        alignments={"news": -0.30, "flow": -0.10, "global": -0.10, "price": -0.10},
+    )
+    assert sum(res.values()) == pytest.approx(1.00, abs=1e-6)
+    # Least-negative factors below prior (global, price) refill to prior 0.20 FIRST,
+    # so news only receives the unavoidable remaining +0.05 (0.27, NOT 0.31).
+    assert res["global"] == pytest.approx(0.20)
+    assert res["price"] == pytest.approx(0.20)
+    assert res["news"] == pytest.approx(0.27)
+    assert res["flow"] == pytest.approx(0.33)
