@@ -732,8 +732,15 @@ class MockExperimentManager:
                         if config.max_single_order_krw is not None
                         else self.settings.max_single_order_krw
                     )
+                    effective_max_pos_weight = min(
+                        self.settings.max_position_weight_pct, config.per_symbol_max_weight_pct
+                    )
+                    max_symbol_notional = (
+                        account.total_equity * (effective_max_pos_weight / 100.0) * 0.9999
+                    )
                     target_notional = min(
                         effective_max_order,
+                        max_symbol_notional,
                         account.total_equity
                         * (config.per_symbol_max_weight_pct / 100.0)
                         * alloc

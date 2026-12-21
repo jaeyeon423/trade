@@ -927,3 +927,79 @@ async def test_intraday_chase_guard_default_blocks_1_96_pct_spike(tmp_path: Path
     mgr2.save_state(st2)
     res2 = await mgr2.run_trade_session(now_kst=datetime(2026, 12, 18, 10, 20, tzinfo=KST))
     assert res2["actions"][0]["action"] == "ORDER_BUY"
+
+
+async def test_risk_on_bonus_multiplier_clamps_to_position_weight_cap(tmp_path: Path) -> None:
+    from app.market_intel.models import MacroIndicator, SymbolNewsSummary
+
+    class _RiskOnIntel(GlobalMarketIntelService):
+        def __init__(self) -> None:
+            super().__init__(enabled=False)
+
+        async def get_snapshot(self, *, force_refresh: bool = False) -> GlobalIntelSnapshot:
+            return GlobalIntelSnapshot(
+                fetched_at="2026-12-21T05:12:00Z",
+                regime="RISK_ON",
+                combined_score=0.35,
+                buy_size_multiplier=1.15,
+                macro_indicators=[
+                    MacroIndicator(
+                        symbol="^GSPC",
+                        name="S&P 500",
+                        price=7050.0,
+                        change_1d_pct=0.9,
+                        change_5d_pct=1.8,
+                    )
+                ],
+                symbol_news={
+                    "000270": SymbolNewsSummary(
+                        symbol="000270",
+                        name="기아",
+                        sentiment_score=0.50,
+                        headline_count=3,
+                        bias="BULLISH",
+                    )
+                },
+            )
+
+    broker = PaperBroker(initial_cash=100_000_000.0)
+    c_list = broker._candles["000270"]
+    base_close = c_list[-2].close
+    for i in range(-25, 0):
+        c_list[i] = c_list[i].model_copy(
+            update={"close": base_close * (1.0 + (i + 25) * 0.002), "open": base_close}
+        )
+    ref_px = c_list[-1].close
+    broker._quotes["000270"] = broker._quotes["000270"].model_copy(update={"price": ref_px})
+
+    settings = _mock_settings().model_copy(
+        update={
+            "max_position_weight_pct": 25.0,
+            "max_single_order_krw": 35_000_000.0,
+        }
+    )
+    mgr = MockExperimentManager(
+        settings,
+        base_dir=tmp_path,
+        broker=broker,
+        intel_service=_RiskOnIntel(),
+        report_store=ReportBlobStore(settings, local_dir=tmp_path, cloud_enabled=False),
+    )
+    mgr.save_config(
+        ExperimentConfig(
+            start_date="2026-12-14",
+            end_date="2027-01-13",
+            symbols=["000270"],
+            per_symbol_max_weight_pct=25.0,
+            target_volatility_pct=100.0,
+            max_single_order_krw=35_000_000.0,
+        )
+    )
+    res = await mgr.run_trade_session(now_kst=datetime(2026, 12, 21, 10, 20, tzinfo=KST))
+    action = res["actions"][0]
+    assert action["action"] == "ORDER_BUY"
+    assert action["quantity"] > 0
+    account = await broker.get_account_summary()
+    pos = next(p for p in account.positions if p.symbol == "000270")
+    assert (pos.market_value / account.total_equity) * 100.0 <= 25.0
+
