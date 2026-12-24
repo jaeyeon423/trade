@@ -186,8 +186,8 @@ def main() -> int:
         "-n",
         "--limit",
         type=int,
-        default=10,
-        help="Maximum recent log entries to show (default: 10)",
+        default=5,
+        help="Maximum recent log entries to show (default: 5)",
     )
     sum_p.add_argument(
         "-w",

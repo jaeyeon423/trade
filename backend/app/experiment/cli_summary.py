@@ -12,6 +12,8 @@ import pandas as pd
 
 from app.broker.hybrid_mock import HybridMockLedger
 from app.experiment.models import (
+    ExperimentState,
+    PreMarketStrategyPlan,
     PublishedReportSnapshot,
     TradeActionLog,
 )
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
     from app.experiment.manager import MockExperimentManager
 
 KST = ZoneInfo("Asia/Seoul")
+_WIDTH = 74
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _TRADE_ACTIONS = {
     "ORDER_BUY",
@@ -52,6 +55,32 @@ _ACTION_LABELS: dict[str, str] = {
     "REGIME_BLOCKED": "장세차단",
 }
 
+_COMPACT_ACTION_BADGES: dict[str, str] = {
+    "ORDER_BUY": "[매수]",
+    "ORDER_SELL": "[매도]",
+    "STOP_LOSS": "[손절]",
+    "TRAILING_STOP": "[손절]",
+    "INTEL_RISK_EXIT": "[청산]",
+    "EOD_FLATTEN": "[청산]",
+    "EOD_FLAT_SKIP": "[생략]",
+    "CHASE_BLOCKED": "[추격]",
+    "BLOCKED": "[거부]",
+    "HOLD": "[관망]",
+    "SKIP_SELL": "[보류]",
+    "SKIP_IDEMPOTENT": "[중복]",
+    "SKIP_ALREADY_HELD": "[보유]",
+    "INTEL_BLOCKED": "[차단]",
+    "REGIME_BLOCKED": "[장세]",
+}
+
+_SELL_ACTIONS = {
+    "ORDER_SELL",
+    "STOP_LOSS",
+    "TRAILING_STOP",
+    "INTEL_RISK_EXIT",
+    "EOD_FLATTEN",
+}
+
 
 def _display_width(text: str) -> int:
     clean = _ANSI_RE.sub("", text)
@@ -64,6 +93,41 @@ def _pad_right(text: str, width: int) -> str:
 
 def _pad_left(text: str, width: int) -> str:
     return (" " * max(0, width - _display_width(text))) + text
+
+
+def _wrap_width(text: str, max_width: int) -> list[str]:
+    if _display_width(text) <= max_width:
+        return [text]
+    lines: list[str] = []
+    cur_chars: list[str] = []
+    cur_w = 0
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in {"F", "W"} else 1
+        if cur_w + w > max_width and cur_chars:
+            lines.append("".join(cur_chars).rstrip())
+            cur_chars = [] if ch == " " else [ch]
+            cur_w = 0 if ch == " " else w
+        else:
+            cur_chars.append(ch)
+            cur_w += w
+    if cur_chars:
+        lines.append("".join(cur_chars).rstrip())
+    return lines or [""]
+
+
+def _truncate_width(text: str, max_width: int) -> str:
+    if _display_width(text) <= max_width:
+        return text
+    out: list[str] = []
+    cur = 0
+    limit = max(0, max_width - 1)
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in {"F", "W"} else 1
+        if cur + w > limit:
+            break
+        out.append(ch)
+        cur += w
+    return "".join(out) + "…"
 
 
 class _Styler:
@@ -89,10 +153,47 @@ class _Styler:
 
     def krx(self, value: float, text: str) -> str:
         if value > 0:
-            return self.wrap(text, "31")  # KRX up: red
+            return self.wrap(text, "91")  # KRX up: bright red
         if value < 0:
-            return self.wrap(text, "34")  # KRX down: blue
+            return self.wrap(text, "94")  # KRX down: bright blue (readable on dark bg)
         return text
+
+    def krx_bold(self, value: float, text: str) -> str:
+        if value > 0:
+            return self.wrap(text, "1;91")
+        if value < 0:
+            return self.wrap(text, "1;94")
+        return self.bold(text)
+
+
+def _section_header(title: str, st: _Styler, width: int = _WIDTH) -> str:
+    prefix_w = 3 + _display_width(title) + 1  # "── " + title + " "
+    rem = max(2, width - prefix_w)
+    return f"{st.dim('── ')}{st.bold(title)}{st.dim(' ' + '─' * rem)}"
+
+
+def _format_krw_short(amount: float) -> str:
+    abs_val = abs(amount)
+    sign = "-" if amount < 0 else ""
+    if abs_val >= 100_000_000:
+        return f"{sign}{abs_val / 100_000_000:.2f}억"
+    if abs_val >= 10_000:
+        return f"{sign}{abs_val / 10_000:,.0f}만"
+    return f"{amount:,.0f}원"
+
+
+def _format_ratio_bar(invested_ratio: float, st: _Styler, width: int = 18) -> str:
+    clamped = min(1.0, max(0.0, invested_ratio))
+    filled = round(clamped * width)
+    empty = width - filled
+    bar = st.cyan("█" * filled) + st.dim("░" * empty)
+    return f"[{bar}]"
+
+
+def _format_mmdd(date_str: str) -> str:
+    if len(date_str) >= 10 and date_str[4] == "-" and date_str[7] == "-":
+        return f"{date_str[5:7]}/{date_str[8:10]}"
+    return date_str
 
 
 def _format_kst_time(iso_str: str) -> str:
@@ -101,6 +202,44 @@ def _format_kst_time(iso_str: str) -> str:
         return dt.strftime("%m-%d %H:%M")
     except ValueError:
         return iso_str[:16]
+
+
+def _format_name_list(names: list[str], *, max_items: int = 3) -> str:
+    if not names:
+        return "없음"
+    if len(names) <= max_items:
+        return ", ".join(names)
+    return f"{', '.join(names[:max_items])} 외 {len(names) - max_items}"
+
+
+def _build_premarket_lines(plan: PreMarketStrategyPlan | None, st: _Styler) -> list[str]:
+    if plan is None:
+        return []
+    mmdd = _format_mmdd(plan.date)
+    buy_names = [s.name for s in plan.buy_candidates]
+    avoid_names = [s.name for s in plan.avoid_or_sell_list]
+    header = f"  {st.bold(f'전략 브리핑 ({mmdd} 장전)')}  {st.cyan(plan.stance_label)}"
+    detail = (
+        f"  매수후보: {_format_name_list(buy_names, max_items=3)}  |  "
+        f"주의: {_format_name_list(avoid_names, max_items=2)}"
+    )
+    return [header, _truncate_width(detail, _WIDTH)]
+
+
+def _color_action_badge(action: str, label: str, st: _Styler, width: int) -> str:
+    padded = _pad_right(label, width)
+    if action == "ORDER_BUY":
+        return st.krx(1.0, padded)
+    if action in _SELL_ACTIONS:
+        return st.krx(-1.0, padded)
+    if action in {"BLOCKED", "CHASE_BLOCKED"}:
+        return st.yellow(padded)
+    return st.dim(padded)
+
+
+def _format_header_line(left: str, right: str, width: int = _WIDTH) -> str:
+    gap = max(2, width - _display_width(left) - _display_width(right))
+    return f"{left}{' ' * gap}{right}"
 
 
 def _load_account_offline(
@@ -192,6 +331,7 @@ async def build_terminal_summary(
     assert_mock_only(manager.settings)
     st = _Styler(color)
     now = datetime.now(tz=KST)
+    today = now.date().isoformat()
 
     if not manager.config_path.exists():
         return (
@@ -223,13 +363,8 @@ async def build_terminal_summary(
     else:
         account = _load_account_offline(manager, ledger, config.execution_mode)
 
-    day_num = manager._day_number(config, now.date().isoformat())
-    mode_label = (
-        "하이브리드 모의계좌 (키움 시세·로컬 체결)"
-        if config.execution_mode == "hybrid_local"
-        else "키움 모의서버 직접체결 (KIWOOM_ENV=mock)"
-    )
-    quote_mode = "실시간 시세 반영" if live else "최근 저장 기준 (--live 로 실시간 조회)"
+    day_num = manager._day_number(config, today)
+    quote_mode = "실시간 시세 반영" if live else "저장 기준 (--live 실시간)"
 
     base_eq = state.initial_equity or (
         ledger.initial_cash if ledger is not None else config.local_initial_cash
@@ -238,15 +373,29 @@ async def build_terminal_summary(
     cash = account.cash
     invested = round(sum(p.market_value for p in account.positions), 2)
     cash_pct = (cash / total_equity * 100.0) if total_equity > 0 else 100.0
+    inv_pct = max(0.0, 100.0 - cash_pct)
     cum_pnl = total_equity - base_eq
     cum_ret_pct = (cum_pnl / base_eq * 100.0) if base_eq > 0 else 0.0
 
     latest_snap = state.daily_snapshots[-1] if state.daily_snapshots else None
-    daily_ret_pct = (
-        account.daily_pnl_pct
-        if live
-        else (latest_snap.daily_return_pct if latest_snap else 0.0)
-    )
+    if live:
+        daily_label = "오늘 손익"
+        daily_ret_pct = account.daily_pnl_pct
+        daily_pnl_krw = account.daily_pnl
+    elif latest_snap is not None:
+        daily_label = f"{_format_mmdd(latest_snap.date)} 마감"
+        daily_ret_pct = latest_snap.daily_return_pct
+        prev_eq = (
+            state.daily_snapshots[-2].total_equity
+            if len(state.daily_snapshots) >= 2
+            else base_eq
+        )
+        daily_pnl_krw = latest_snap.total_equity - prev_eq
+    else:
+        daily_label = "일간 손익"
+        daily_ret_pct = 0.0
+        daily_pnl_krw = 0.0
+
     alpha_pct = latest_snap.alpha_pct if latest_snap else 0.0
     peak_eq = max(state.peak_equity, total_equity, base_eq)
     mdd_pct = ((peak_eq - total_equity) / peak_eq * 100.0) if peak_eq > 0 else 0.0
@@ -256,77 +405,75 @@ async def build_terminal_summary(
 
     from app.experiment.arena import _summarize_arm_params
 
-    sep = st.dim("=" * 78)
-    sub_sep = st.dim("-" * 78)
+    heavy_sep = st.dim("━" * _WIDTH)
+    title_left = f"  {st.bold(st.cyan(f'[{config.experiment_id}] 모의투자 현황'))}"
+    title_right = f"{st.bold(f'Day {day_num}/30')} · {now.strftime('%m-%d %H:%M')}  "
+    params_lines = _wrap_width(_summarize_arm_params(config), _WIDTH - 8)
+
+    bar_str = _format_ratio_bar(inv_pct / 100.0, st)
     lines: list[str] = [
-        sep,
-        f"{st.bold(st.cyan(f'[{config.experiment_id}] 모의투자 매수/매도 · 수익률 현황'))}  "
-        f"{st.bold(f'Day {day_num}/30')}  ({now.strftime('%Y-%m-%d %H:%M:%S KST')})",
-        f"계좌: {mode_label} | 시세: {quote_mode}",
-        f"전략: {config.strategy.value} ({_summarize_arm_params(config)})",
-        sep,
-        st.bold("1. 계좌 · 수익률 요약"),
+        heavy_sep,
+        _format_header_line(title_left, title_right),
+        f"  {st.dim(f'시세: {quote_mode}  |  전략: {config.strategy.value}')}",
+        f"  {st.dim(f'설정: {params_lines[0]}')}",
+        *[f"  {st.dim(f'      {extra}')}" for extra in params_lines[1:]],
+        heavy_sep,
+        "",
         (
-            f"  총 평가자산 : {st.bold(f'{total_equity:>13,.0f}원')}   "
-            f"(주식 {invested:,.0f}원 · 예수금 {cash:,.0f}원 [{cash_pct:.1f}%])"
+            f"  {_pad_right('총 평가자산', 12)}  "
+            f"{st.bold(_pad_left(f'{total_equity:,.0f}원', 13))}   "
+            f"{st.dim(f'원금 {base_eq:,.0f}원')}"
         ),
         (
-            f"  누적 손익   : {st.krx(cum_pnl, f'{cum_pnl:>+13,.0f}원')}   "
-            f"({st.krx(cum_ret_pct, f'{cum_ret_pct:+.2f}%')} · 시작자산 {base_eq:,.0f}원)"
+            f"  {_pad_right('누적 손익', 12)}  "
+            f"{st.krx_bold(cum_pnl, _pad_left(f'{cum_pnl:+,.0f}원', 13))}   "
+            f"({st.krx_bold(cum_ret_pct, f'{cum_ret_pct:+.2f}%')})"
         ),
         (
-            f"  미실현/실현 : 평가손익 "
-            f"{st.krx(account.unrealized_pnl, f'{account.unrealized_pnl:+,.0f}원')} | "
-            f"실현손익 {st.krx(realized_pnl, f'{realized_pnl:+,.0f}원')} | "
-            f"누적 수수료/세금 {fees_paid:,.0f}원"
+            f"  {_pad_right(daily_label, 12)}  "
+            f"{st.krx(daily_pnl_krw, _pad_left(f'{daily_pnl_krw:+,.0f}원', 13))}   "
+            f"({st.krx(daily_ret_pct, f'{daily_ret_pct:+.2f}%')})"
         ),
         (
-            f"  리포트 지표 : 일간 {st.krx(daily_ret_pct, f'{daily_ret_pct:+.2f}%')} | "
-            f"B&H 대비 Alpha {st.krx(alpha_pct, f'{alpha_pct:+.2f}%p')} | "
-            f"MDD -{mdd_pct:.2f}%"
+            f"  {_pad_right('평가 / 실현', 12)}  "
+            f"{st.krx(account.unrealized_pnl, f'{account.unrealized_pnl:+,.0f}원')} / "
+            f"{st.krx(realized_pnl, f'{realized_pnl:+,.0f}원')}  "
+            f"{st.dim(f'(수수료 {fees_paid:,.0f}원)')}"
         ),
-        sub_sep,
-        st.bold(f"2. 보유 종목 현황 ({len(account.positions)}종목)"),
+        (
+            f"  {_pad_right('시장 대비', 12)}  "
+            f"Alpha {st.krx(alpha_pct, f'{alpha_pct:+.2f}%p')} · "
+            f"최대낙폭(MDD) -{mdd_pct:.2f}%"
+        ),
+        "",
+        (
+            f"  투자 비중  {bar_str}  "
+            f"주식 {inv_pct:.1f}% ({_format_krw_short(invested)}) · "
+            f"현금 {cash_pct:.1f}% ({_format_krw_short(cash)})"
+        ),
+        "",
+        _section_header(f"보유 종목 ({len(account.positions)}종목)", st),
     ]
 
     if not account.positions:
-        lines.append("  현재 보유 중인 종목이 없습니다 (전액 예수금 대기).")
+        lines.append(f"  {st.dim('보유 중인 종목이 없습니다 (전액 현금 대기).')}")
     else:
-        header = (
-            "  "
-            + _pad_right("종목", 18)
-            + " "
-            + _pad_left("수량", 6)
-            + " "
-            + _pad_left("매수단가", 11)
-            + " "
-            + _pad_left("현재가", 11)
-            + " "
-            + _pad_left("평가금액", 12)
-            + " "
-            + _pad_left("평가손익 (수익률)", 20)
-        )
-        lines.append(st.dim(header))
-        for pos in account.positions:
-            sym_lbl = f"{pos.name}({pos.symbol})"
-            pnl_str = f"{pos.unrealized_pnl:+,.0f}원 ({pos.return_pct:+.2f}%)"
-            row = (
-                "  "
-                + _pad_right(sym_lbl, 18)
-                + " "
-                + _pad_left(f"{pos.quantity}주", 6)
-                + " "
-                + _pad_left(f"{pos.avg_price:,.0f}원", 11)
-                + " "
-                + _pad_left(f"{pos.current_price:,.0f}원", 11)
-                + " "
-                + _pad_left(f"{pos.market_value:,.0f}원", 12)
-                + " "
-                + _pad_left(st.krx(pos.unrealized_pnl, pnl_str), 20)
+        sorted_pos = sorted(account.positions, key=lambda p: -p.unrealized_pnl)
+        for idx, pos in enumerate(sorted_pos):
+            branch = "└─" if idx == len(sorted_pos) - 1 else "├─"
+            sym_lbl = _pad_right(f"{pos.name}({pos.symbol})", 17)
+            qty_col = _pad_left(f"{pos.quantity}주", 5)
+            px_flow = (
+                f"{_pad_left(f'{pos.avg_price:,.0f}', 8)}->"
+                f"{_pad_left(f'{pos.current_price:,.0f}원', 10)}"
             )
-            lines.append(row)
+            pnl_str = f"{pos.unrealized_pnl:+,.0f}원 ({pos.return_pct:+.2f}%)"
+            lines.append(
+                f"  {st.dim(branch)} {sym_lbl} {qty_col}  {px_flow}  "
+                f"{st.krx(pos.unrealized_pnl, _pad_left(pnl_str, 19))}"
+            )
 
-    lines.extend([sub_sep, st.bold(f"3. 최근 매수/매도 체결 내역 (최대 {limit}건)")])
+    lines.extend(["", _section_header(f"최근 체결 내역 (최대 {limit}건)", st)])
 
     seen_order_ids: set[str] = set()
     entries: list[TradeActionLog] = []
@@ -361,57 +508,41 @@ async def build_terminal_summary(
                 break
 
     if not entries:
-        lines.append("  기록된 매수/매도 체결 내역이 없습니다 (`--all`로 관망 로그 포함 확인).")
+        lines.append(f"  {st.dim('기록된 체결 내역이 없습니다 (`--all`로 관망 로그 포함 확인).')}")
     else:
         for item in entries:
             ts = _format_kst_time(item.timestamp)
             lbl = _ACTION_LABELS.get(item.action, item.action)
-            if item.action == "ORDER_BUY":
-                lbl_colored = st.krx(1.0, _pad_right(lbl, 8))
-            elif item.action in {
-                "ORDER_SELL",
-                "STOP_LOSS",
-                "TRAILING_STOP",
-                "INTEL_RISK_EXIT",
-                "EOD_FLATTEN",
-            }:
-                lbl_colored = st.krx(-1.0, _pad_right(lbl, 8))
-            elif item.action == "BLOCKED":
-                lbl_colored = st.yellow(_pad_right(lbl, 8))
-            else:
-                lbl_colored = st.dim(_pad_right(lbl, 8))
-
-            sym_name = _pad_right(f"{item.symbol_name}({item.symbol})", 18)
+            lbl_colored = _color_action_badge(item.action, lbl, st, 8)
+            sym_name = _pad_right(f"{item.symbol_name}({item.symbol})", 17)
             qty_txt = (
-                f"{item.quantity}주 @ {item.price:,.0f}원"
+                f"{_pad_left(f'{item.quantity}주', 6)}  {_pad_left(f'{item.price:,.0f}원', 11)}"
                 if item.quantity > 0
-                else f"기준가 {item.price:,.0f}원"
+                else f"기준가 {_pad_left(f'{item.price:,.0f}원', 11)}"
             )
             notional_txt = (
-                f" ({item.quantity * item.price:,.0f}원)"
+                f" ({_format_krw_short(item.quantity * item.price)})"
                 if item.quantity > 0 and item.price > 0
                 else ""
             )
-            oid_txt = f" [{item.order_id}]" if item.order_id else ""
             lines.append(
-                f"  {st.dim(ts)}  {lbl_colored}  {sym_name}  "
-                f"{qty_txt}{notional_txt}{st.dim(oid_txt)}"
+                f"  {st.dim(ts)}  {lbl_colored}  {sym_name}  {qty_txt}{st.dim(notional_txt)}"
             )
 
-    lines.append(sub_sep)
+    lines.append("")
     if state.post_mortems:
         last_pm = state.post_mortems[-1]
-        lines.append(
-            f"{st.bold('4. 최근 사후 평가')}: {last_pm.date} | {last_pm.verdict_summary}"
-        )
+        lines.append(_section_header(f"최근 사후 평가 ({_format_mmdd(last_pm.date)})", st))
+        lines.append(f"  {last_pm.verdict_summary}")
         for lesson in state.next_day_lessons[:2]:
-            lines.append(f"  • {lesson}")
+            wrapped = _wrap_width(lesson, _WIDTH - 4)
+            lines.append(f"  {st.dim('•')} {wrapped[0]}")
+            for cont in wrapped[1:]:
+                lines.append(f"    {cont}")
     else:
-        lines.append(
-            f"{st.bold('4. 사후 평가 안내')}: 아직 장 마감 사후 평가 전입니다 "
-            "(15:45 KST 자동 채점 후 내일 투자 반영)."
-        )
-    lines.append(sep)
+        lines.append(_section_header("사후 평가 안내", st))
+        lines.append(f"  {st.dim('아직 장 마감 사후 평가 전입니다 (15:45 KST 자동 채점).')}")
+    lines.append(heavy_sep)
     return "\n".join(lines)
 
 
@@ -424,7 +555,7 @@ async def build_arena_terminal_summary(
     limit: int = 10,
     color: bool = True,
 ) -> str:
-    """Build an aligned Korean terminal summary for the 5-arm 500M arena or one arm."""
+    """Build a clean, 74-column Korean terminal dashboard for the 5-arm arena or one arm."""
     from app.experiment.manager import assert_mock_only
 
     assert_mock_only(arena_mgr.settings)
@@ -457,8 +588,8 @@ async def build_arena_terminal_summary(
                 color=color,
             )
             banner = (
-                f"{st.bold(st.cyan(f'[아레나 전략 상세: {arm_def.label} ({arm_def.arm_id})]'))}  "
-                f"{arm_def.description}"
+                f"{st.bold(st.cyan(f'[아레나 전략 상세: {arm_def.label} ({arm_def.arm_id})]'))}\n"
+                f"  {st.dim(arm_def.description)}"
             )
             return f"{banner}\n{body}"
         finally:
@@ -490,7 +621,6 @@ async def build_arena_terminal_summary(
             await shared_client.aclose()
 
     day_num = arena_mgr._day_number(arena_cfg, today)
-    quote_mode = "실시간 시세 반영" if live else "최근 저장 기준 (--live 로 실시간 조회)"
     base_eq = summary.total_initial_capital
     cum_pnl = summary.total_equity - base_eq
     cash_pct = (
@@ -498,139 +628,225 @@ async def build_arena_terminal_summary(
         if summary.total_equity > 0
         else 100.0
     )
+    inv_pct = max(0.0, 100.0 - cash_pct)
+
+    # When offline before today's close/trade, display the most recent closed trading day's
+    # daily return and grade instead of a misleading "+0.00% / -".
+    has_today_snap = any(s.date == today for s in arena_state.daily_snapshots)
+    total_trades_today = sum(a.trades_today for a in summary.leaderboard)
+    use_last_closed = (
+        (not live)
+        and (not has_today_snap)
+        and total_trades_today == 0
+        and bool(arena_state.daily_snapshots)
+    )
+
+    ref_date: str | None = None
+    if use_last_closed:
+        last_snap = arena_state.daily_snapshots[-1]
+        ref_date = last_snap.date
+        ref_mmdd = _format_mmdd(ref_date)
+        prev_eq = (
+            arena_state.daily_snapshots[-2].total_equity
+            if len(arena_state.daily_snapshots) >= 2
+            else (arena_state.initial_equity or base_eq)
+        )
+        day_pnl_krw = last_snap.total_equity - prev_eq
+        day_ret_pct = last_snap.daily_return_pct
+        day_row_label = f"{ref_mmdd} 마감"
+        day_col_header = ref_mmdd
+        quote_subtitle = f"저장 기준 ({ref_mmdd} 마감 · 실시간 시세는 --live)"
+    else:
+        prior_snaps = [s for s in arena_state.daily_snapshots if s.date < today]
+        prev_eq = (
+            prior_snaps[-1].total_equity
+            if prior_snaps
+            else (arena_state.initial_equity or base_eq)
+        )
+        day_pnl_krw = summary.total_equity - prev_eq
+        day_ret_pct = summary.combined_daily_return_pct
+        if live:
+            day_row_label = "오늘 손익"
+            day_col_header = "오늘"
+            quote_subtitle = "실시간 시세 반영 (키움 모의시세 · 로컬 체결)"
+        else:
+            day_row_label = f"{_format_mmdd(today)} 마감"
+            day_col_header = "오늘"
+            quote_subtitle = "저장 기준 (실시간 시세는 --live)"
 
     cum_ret_str = f"{summary.combined_cumulative_return_pct:+.2f}%"
-    day_ret_str = f"{summary.combined_daily_return_pct:+.2f}%"
+    day_ret_str = f"{day_ret_pct:+.2f}%"
     alpha_ret_str = f"{summary.combined_alpha_pct:+.2f}%p"
 
-    sep = st.dim("=" * 86)
-    sub_sep = st.dim("-" * 86)
+    # Representative premarket plan (prefer adaptive_news, fallback to first available)
+    rep_state: ExperimentState | None = arm_states.get("adaptive_news")
+    if rep_state is None or rep_state.latest_premarket_plan is None:
+        rep_state = next(
+            (s for s in arm_states.values() if s.latest_premarket_plan is not None),
+            None,
+        )
+    premarket_plan = rep_state.latest_premarket_plan if rep_state is not None else None
+
+    heavy_sep = st.dim("━" * _WIDTH)
+    title_left = (
+        f"  {st.bold(st.cyan('5전략 아레나 통합 현황'))} "
+        f"{st.dim(f'({base_eq / 100_000_000:.0f}억 · 1억×{summary.arm_count})')}"
+    )
+    title_right = f"{st.bold(f'Day {day_num}/30')} · {now.strftime('%m-%d %H:%M')}  "
+    bar_str = _format_ratio_bar(inv_pct / 100.0, st)
+
     lines: list[str] = [
-        sep,
+        heavy_sep,
+        _format_header_line(title_left, title_right),
+        f"  {st.dim(quote_subtitle)}",
+        heavy_sep,
+        "",
         (
-            f"{st.bold(st.cyan(f'[{arena_cfg.arena_id}] 5전략 아레나 통합 현황'))} "
-            f"({base_eq / 100_000_000:.0f}억 원 · 1억×{summary.arm_count})  "
-            f"{st.bold(f'Day {day_num}/30')}  ({now.strftime('%Y-%m-%d %H:%M:%S KST')})"
-        ),
-        f"계좌: 하이브리드 모의원장 5계좌 (키움 실시간 시세·로컬 체결) | 시세: {quote_mode}",
-        sep,
-        st.bold("1. 5억 원 통합 계좌 · 수익률 요약"),
-        (
-            f"  총 평가자산 : {st.bold(f'{summary.total_equity:>14,.0f}원')}   "
-            f"(주식 {summary.total_invested_value:,.0f}원 · "
-            f"예수금 {summary.total_cash:,.0f}원 [{cash_pct:.1f}%])"
+            f"  {_pad_right('총 평가자산', 12)}  "
+            f"{st.bold(_pad_left(f'{summary.total_equity:,.0f}원', 13))}   "
+            f"{st.dim(f'원금 {base_eq:,.0f}원')}"
         ),
         (
-            f"  누적 손익   : {st.krx(cum_pnl, f'{cum_pnl:>+14,.0f}원')}   "
-            f"({st.krx(summary.combined_cumulative_return_pct, cum_ret_str)} "
-            f"· 시작자산 {base_eq:,.0f}원)"
+            f"  {_pad_right('누적 손익', 12)}  "
+            f"{st.krx_bold(cum_pnl, _pad_left(f'{cum_pnl:+,.0f}원', 13))}   "
+            f"({st.krx_bold(summary.combined_cumulative_return_pct, cum_ret_str)})"
         ),
         (
-            f"  미실현/실현 : 평가손익 "
-            f"{st.krx(summary.total_unrealized_pnl, f'{summary.total_unrealized_pnl:+,.0f}원')} | "
-            f"실현손익 "
-            f"{st.krx(summary.total_realized_pnl, f'{summary.total_realized_pnl:+,.0f}원')} | "
-            f"누적 수수료/세금 {summary.total_fees_paid:,.0f}원"
+            f"  {_pad_right(day_row_label, 12)}  "
+            f"{st.krx(day_pnl_krw, _pad_left(f'{day_pnl_krw:+,.0f}원', 13))}   "
+            f"({st.krx(day_ret_pct, day_ret_str)})"
         ),
         (
-            f"  리포트 지표 : 일간 "
-            f"{st.krx(summary.combined_daily_return_pct, day_ret_str)} | "
-            f"B&H 대비 Alpha "
-            f"{st.krx(summary.combined_alpha_pct, alpha_ret_str)} | "
-            f"MDD -{summary.combined_mdd_pct:.2f}%"
+            f"  {_pad_right('평가 / 실현', 12)}  "
+            f"{st.krx(summary.total_unrealized_pnl, f'{summary.total_unrealized_pnl:+,.0f}원')} / "
+            f"{st.krx(summary.total_realized_pnl, f'{summary.total_realized_pnl:+,.0f}원')}  "
+            f"{st.dim(f'(수수료 {summary.total_fees_paid:,.0f}원)')}"
         ),
-        sub_sep,
-        st.bold("2. 5전략 아레나 리더보드"),
+        (
+            f"  {_pad_right('시장 대비', 12)}  "
+            f"Alpha {st.krx(summary.combined_alpha_pct, alpha_ret_str)} · "
+            f"최대낙폭(MDD) -{summary.combined_mdd_pct:.2f}%"
+        ),
+        "",
+        (
+            f"  투자 비중  {bar_str}  "
+            f"주식 {inv_pct:.1f}% ({_format_krw_short(summary.total_invested_value)}) · "
+            f"현금 {cash_pct:.1f}% ({_format_krw_short(summary.total_cash)})"
+        ),
     ]
 
+    brief_lines = _build_premarket_lines(premarket_plan, st)
+    if brief_lines:
+        lines.append("")
+        lines.extend(brief_lines)
+
+    lines.extend(["", _section_header("5전략 순위 (각 1억 원)", st)])
     lb_header = (
         "  "
         + _pad_right("순위", 4)
         + " "
-        + _pad_right("전략", 18)
+        + _pad_right("전략", 17)
         + " "
-        + _pad_left("평가자산", 14)
+        + _pad_left("원금대비 손익", 13)
         + " "
         + _pad_left("누적", 8)
         + " "
-        + _pad_left("일간", 8)
-        + " "
-        + _pad_left("Alpha", 9)
-        + " "
-        + _pad_left("현금%", 7)
+        + _pad_left(day_col_header, 8)
         + " "
         + _pad_left("보유", 5)
+        + " "
+        + _pad_left("현금", 5)
         + " "
         + _pad_left("등급", 4)
     )
     lines.append(st.dim(lb_header))
+
     for arm in summary.leaderboard:
+        arm_st = arm_states.get(arm.arm_id)
+        arm_pnl = arm.total_equity - arm.initial_capital
         arm_cash_pct = (arm.cash / arm.total_equity * 100.0) if arm.total_equity > 0 else 100.0
-        grade_str = arm.post_mortem_grade or "-"
-        alpha_str = f"{arm.alpha_pct:+.2f}%p"
-        cum_str = f"{arm.cumulative_return_pct:+.2f}%"
-        day_str = f"{arm.daily_return_pct:+.2f}%"
+
+        arm_day_ret = arm.daily_return_pct
+        if use_last_closed and ref_date is not None and arm_st is not None:
+            matched_snap = next(
+                (s for s in reversed(arm_st.daily_snapshots) if s.date == ref_date),
+                None,
+            )
+            if matched_snap is not None:
+                arm_day_ret = matched_snap.daily_return_pct
+
+        grade_str = arm.post_mortem_grade
+        if not grade_str and arm_st is not None and arm_st.post_mortems:
+            grade_str = arm_st.post_mortems[-1].overall_grade
+        grade_str = grade_str or "-"
+
+        pnl_txt = f"{arm_pnl:+,.0f}원"
+        cum_txt = f"{arm.cumulative_return_pct:+.2f}%"
+        day_txt = f"{arm_day_ret:+.2f}%"
         row = (
             "  "
             + _pad_right(f"#{arm.rank}", 4)
             + " "
-            + _pad_right(arm.label, 18)
+            + _pad_right(arm.label, 17)
             + " "
-            + _pad_left(f"{arm.total_equity:,.0f}원", 14)
+            + _pad_left(st.krx(arm_pnl, pnl_txt), 13)
             + " "
-            + _pad_left(st.krx(arm.cumulative_return_pct, cum_str), 8)
+            + _pad_left(st.krx(arm.cumulative_return_pct, cum_txt), 8)
             + " "
-            + _pad_left(st.krx(arm.daily_return_pct, day_str), 8)
-            + " "
-            + _pad_left(st.krx(arm.alpha_pct, alpha_str), 9)
-            + " "
-            + _pad_left(f"{arm_cash_pct:.1f}%", 7)
+            + _pad_left(st.krx(arm_day_ret, day_txt), 8)
             + " "
             + _pad_left(f"{arm.open_positions_count}개", 5)
+            + " "
+            + _pad_left(f"{arm_cash_pct:.0f}%", 5)
             + " "
             + _pad_left(grade_str, 4)
         )
         lines.append(row)
 
-    lines.extend([sub_sep, st.bold("3. 전략별 보유 종목 현황")])
-    any_pos = any(arm.positions for arm in summary.leaderboard)
-    if not any_pos:
-        lines.append("  전 전략 예수금 100% 대기 중 (보유 종목 없음).")
+    total_pos_count = sum(len(arm.positions) for arm in summary.leaderboard)
+    pos_title = (
+        f"보유 종목 (총 {total_pos_count}건 · 평가 {summary.total_unrealized_pnl:+,.0f}원)"
+        if total_pos_count > 0
+        else "보유 종목"
+    )
+    lines.extend(["", _section_header(pos_title, st)])
+
+    if total_pos_count == 0:
+        lines.append(f"  {st.dim('전 전략 현금 100% 대기 중 (보유 종목 없음).')}")
     else:
-        pos_header = (
-            "  "
-            + _pad_right("전략", 16)
-            + " "
-            + _pad_right("종목", 16)
-            + " "
-            + _pad_left("수량", 6)
-            + " "
-            + _pad_left("매수단가", 11)
-            + " "
-            + _pad_left("현재가", 11)
-            + " "
-            + _pad_left("평가손익 (수익률)", 19)
+        arms_with_pos = sorted(
+            (arm for arm in summary.leaderboard if arm.positions),
+            key=lambda a: -a.unrealized_pnl,
         )
-        lines.append(st.dim(pos_header))
-        for arm in summary.leaderboard:
-            for pos in arm.positions:
+        cash_only_arms = [arm.label for arm in summary.leaderboard if not arm.positions]
+        for arm in arms_with_pos:
+            arm_unrl = st.krx(arm.unrealized_pnl, f"{arm.unrealized_pnl:+,.0f}원")
+            lines.append(
+                f"  {st.bold(arm.label)} "
+                f"{st.dim(f'({len(arm.positions)}종목 ·')} {arm_unrl}{st.dim(')')}"
+            )
+            sorted_pos = sorted(arm.positions, key=lambda p: -p.unrealized_pnl)
+            for idx, pos in enumerate(sorted_pos):
+                branch = "└─" if idx == len(sorted_pos) - 1 else "├─"
+                name_col = _pad_right(pos.name, 10)
+                qty_col = _pad_left(f"{pos.quantity}주", 5)
+                px_flow = (
+                    f"{_pad_left(f'{pos.avg_price:,.0f}', 9)} -> "
+                    f"{_pad_left(f'{pos.current_price:,.0f}원', 11)}"
+                )
                 pnl_str = f"{pos.unrealized_pnl:+,.0f}원 ({pos.return_pct:+.2f}%)"
                 lines.append(
-                    "  "
-                    + _pad_right(arm.label, 16)
-                    + " "
-                    + _pad_right(f"{pos.name}({pos.symbol})", 16)
-                    + " "
-                    + _pad_left(f"{pos.quantity}주", 6)
-                    + " "
-                    + _pad_left(f"{pos.avg_price:,.0f}원", 11)
-                    + " "
-                    + _pad_left(f"{pos.current_price:,.0f}원", 11)
-                    + " "
-                    + _pad_left(st.krx(pos.unrealized_pnl, pnl_str), 19)
+                    f"    {st.dim(branch)} {name_col} {qty_col}  {px_flow}  "
+                    f"{st.krx(pos.unrealized_pnl, _pad_left(pnl_str, 19))}"
                 )
+        if cash_only_arms:
+            cash_note = f"※ 보유 없음 (전액 현금): {', '.join(cash_only_arms)}"
+            wrapped_note = _wrap_width(cash_note, _WIDTH - 2)
+            lines.append(f"  {st.dim(wrapped_note[0])}")
+            for cont in wrapped_note[1:]:
+                lines.append(f"    {st.dim(cont)}")
 
-    lines.extend([sub_sep, st.bold(f"4. 최근 매수/매도 체결 내역 (최대 {limit}건)")])
+    lines.extend(["", _section_header(f"최근 체결 (최근 {limit}건 · 더보기는 -n 10)", st)])
     label_map = {a.arm_id: a.label for a in arena_cfg.arms}
     tagged_entries: list[tuple[str, TradeActionLog]] = []
     for a_id, arm_st in arm_states.items():
@@ -643,42 +859,36 @@ async def build_arena_terminal_summary(
     tagged_entries = tagged_entries[:limit]
 
     if not tagged_entries:
-        lines.append("  기록된 매수/매도 체결 내역이 없습니다 (`--all`로 관망 로그 포함 확인).")
+        lines.append(f"  {st.dim('기록된 체결 내역이 없습니다 (`--all`로 관망 로그 포함 확인).')}")
     else:
         for arm_lbl, item in tagged_entries:
             ts = _format_kst_time(item.timestamp)
-            lbl = _ACTION_LABELS.get(item.action, item.action)
-            if item.action == "ORDER_BUY":
-                lbl_colored = st.krx(1.0, _pad_right(lbl, 8))
-            elif item.action in {
-                "ORDER_SELL",
-                "STOP_LOSS",
-                "TRAILING_STOP",
-                "INTEL_RISK_EXIT",
-                "EOD_FLATTEN",
-            }:
-                lbl_colored = st.krx(-1.0, _pad_right(lbl, 8))
-            elif item.action == "BLOCKED":
-                lbl_colored = st.yellow(_pad_right(lbl, 8))
-            else:
-                lbl_colored = st.dim(_pad_right(lbl, 8))
-            arm_col = _pad_right(f"[{arm_lbl}]", 18)
-            sym_col = _pad_right(f"{item.symbol_name}({item.symbol})", 17)
-            qty_txt = (
-                f"{item.quantity}주 @ {item.price:,.0f}원"
+            badge = _COMPACT_ACTION_BADGES.get(item.action, f"[{item.action[:4]}]")
+            badge_col = _color_action_badge(item.action, badge, st, 6)
+            sym_col = _pad_right(item.symbol_name, 10)
+            qty_col = (
+                f"{_pad_left(f'{item.quantity}주', 5)} {_pad_left(f'{item.price:,.0f}원', 11)}"
                 if item.quantity > 0
-                else f"기준가 {item.price:,.0f}원"
+                else f"기준 {_pad_left(f'{item.price:,.0f}원', 11)}"
             )
             lines.append(
-                f"  {st.dim(ts)}  {arm_col}  {lbl_colored}  {sym_col}  {qty_txt}"
+                f"  {st.dim(ts)}  {badge_col}  {sym_col} {qty_col}  {st.dim(arm_lbl)}"
             )
 
-    arm_ids_txt = "|".join(a.arm_id for a in arena_cfg.arms)
+    arm_ids = [a.arm_id for a in arena_cfg.arms]
+    first_ids = ", ".join(arm_ids[:3])
+    rest_ids = ", ".join(arm_ids[3:])
+    wrap_ids = bool(rest_ids) and (len(first_ids) + len(rest_ids) >= 58)
+    ids_line1 = f"{first_ids}," if wrap_ids else (", ".join(arm_ids))
     lines.extend(
         [
-            sub_sep,
-            f"개별 전략 상세 조회: ./trade-status --arm <{arm_ids_txt}>",
-            sep,
+            "",
+            heavy_sep,
+            f"  {st.dim('실시간: ./trade-status --live  |  자동갱신: ./trade-status -w 30')}",
+            f"  {st.dim('상세  : ./trade-status --arm <전략명>  |  전체로그: --all')}",
+            f"  {st.dim(f'전략명: {ids_line1}')}",
         ]
     )
+    if wrap_ids:
+        lines.append(f"  {st.dim(f'        {rest_ids}')}")
     return "\n".join(lines)
