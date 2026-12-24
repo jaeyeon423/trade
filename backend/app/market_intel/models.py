@@ -53,7 +53,14 @@ class NewsHeadline(BaseModel):
     source: str
     published_at: str
     link: str = ""
-    category: Literal["macro", "semiconductor", "korea_auto_bio"]
+    category: Literal[
+        "macro",
+        "korea_etf",
+        "semiconductor",
+        "korea_auto_bio",
+        "financial_bio",
+        "internet_tech",
+    ]
     sentiment_score: float
     matched_keywords: list[str] = Field(default_factory=list)
 

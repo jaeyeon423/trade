@@ -86,7 +86,7 @@ export function GlobalIntelCard({ intel, onSelectSymbol }: GlobalIntelCardProps)
       </div>
 
       {intel.macro_indicators.length > 0 && (
-        <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+        <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
           {intel.macro_indicators.map((m) => (
             <div
               key={m.symbol}

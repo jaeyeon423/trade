@@ -31,30 +31,82 @@ MACRO_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("^GSPC", "S&P 500"),
     ("^IXIC", "NASDAQ"),
     ("^SOX", "SOX 반도체"),
+    ("EWY", "MSCI 한국 ETF"),
+    ("ES=F", "S&P 500 선물"),
+    ("NQ=F", "NASDAQ 선물"),
     ("^VIX", "VIX 공포지수"),
     ("KRW=X", "원/달러 환율"),
+    ("^TNX", "미 10년물 금리"),
+    ("CARZ", "글로벌 자동차"),
+    ("XLF", "미국 금융 ETF"),
+    ("XLV", "미국 헬스케어"),
 )
 
-RSS_FEEDS: tuple[tuple[Literal["macro", "semiconductor", "korea_auto_bio"], str], ...] = (
+NewsCategory = Literal[
+    "macro",
+    "korea_etf",
+    "semiconductor",
+    "korea_auto_bio",
+    "financial_bio",
+    "internet_tech",
+]
+
+RSS_FEEDS: tuple[tuple[NewsCategory, str], ...] = (
     (
         "macro",
         "https://news.google.com/rss/search?q="
-        "US+stock+market+OR+Federal+Reserve+OR+US+tariffs+when:1d"
+        "(%22Wall+Street%22+OR+%22S%26P+500%22+OR+%22Federal+Reserve%22+OR+%22US+tariffs%22)"
+        "+-mortgage+-homebuyers+when:1d"
+        "&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "korea_etf",
+        "https://news.google.com/rss/search?q="
+        "(KOSPI+OR+%22South+Korea+stocks%22+OR+%22MSCI+South+Korea%22+OR+EWY"
+        "+OR+%22won-dollar%22)+-Upbit+-crypto+when:1d"
         "&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "semiconductor",
         "https://news.google.com/rss/search?q="
-        "Nvidia+OR+semiconductor+stocks+OR+Samsung+Electronics+OR+SK+Hynix+when:1d"
+        "(Nvidia+OR+%22semiconductor+stocks%22+OR+TSMC+OR+Micron"
+        "+OR+%22Samsung+Electronics%22+OR+%22SK+Hynix%22)+when:1d"
         "&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "korea_auto_bio",
         "https://news.google.com/rss/search?q="
-        "Hyundai+Motor+OR+Kia+OR+Celltrion+OR+Korea+KOSPI+stocks+when:1d"
+        "(%22Hyundai+Motor%22+OR+%22Kia+Corp%22+OR+%22Kia+EV%22+OR+%22auto+tariffs%22"
+        "+OR+%22EV+sales%22)+-NBA+-sports+when:1d"
+        "&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "financial_bio",
+        "https://news.google.com/rss/search?q="
+        "(%22US+bank+stocks%22+OR+%22KB+Financial%22+OR+Celltrion+OR+biosimilar+OR+%22biotech+stocks%22)"
+        "+when:1d"
+        "&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "internet_tech",
+        "https://news.google.com/rss/search?q="
+        "(Alphabet+OR+Meta+OR+Amazon+OR+NAVER+OR+Kakao)+stocks+when:1d"
         "&hl=en-US&gl=US&ceid=US:en",
     ),
 )
+
+_MACRO_NOISE_RE = re.compile(
+    r"\b(?:mortgage\s+rates?|home\s+loan|homebuyers?|credit\s+card\s+apr|auto\s+loan|refinance"
+    r"|kia\s+rookie\s+ladder|nba|upbit|bithumb|memecoin)\b",
+    re.IGNORECASE,
+)
+_RATE_FALL_RE = re.compile(
+    r"\b(?:interest\s+rates?|mortgage\s+rates?|bond\s+yields?|treasury\s+yields?|yields?|inflation)"
+    r"\s+(?:will\s+|may\s+|could\s+|to\s+|expected\s+to\s+)?"
+    r"(?:drop|drops|fall|falls|decline|declines|slide|slides)\b",
+    re.IGNORECASE,
+)
+_PCT_UP_RE = re.compile(r"\bup\s+\d+(?:\.\d+)?%", re.IGNORECASE)
 
 STRONG_BEARISH: tuple[tuple[str, float], ...] = (
     ("crash", -0.75),
@@ -142,14 +194,31 @@ STRONG_BULLISH: tuple[tuple[str, float], ...] = (
 MODERATE_BULLISH: tuple[tuple[str, float], ...] = (
     ("rises", 0.35),
     ("rise", 0.3),
+    ("rose", 0.35),
     ("gains", 0.35),
     ("gain", 0.3),
+    ("gained", 0.35),
     ("rebound", 0.4),
     ("rebounds", 0.4),
+    ("rebounded", 0.4),
+    ("reclaim", 0.4),
+    ("reclaims", 0.4),
     ("recover", 0.35),
     ("recovers", 0.4),
     ("recovers losses", 0.45),
     ("climbs", 0.35),
+    ("climbed", 0.35),
+    ("advances", 0.35),
+    ("advance", 0.3),
+    ("jumps", 0.4),
+    ("jumped", 0.4),
+    ("closes higher", 0.4),
+    ("edges higher", 0.3),
+    ("higher", 0.3),
+    ("tops", 0.3),
+    ("outperforms", 0.35),
+    ("outperform", 0.35),
+    ("rallied", 0.45),
     ("optimism", 0.35),
     ("resilient", 0.3),
     ("growth", 0.3),
@@ -363,6 +432,7 @@ SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
         "nvidia",
         "amd",
         "tsmc",
+        "micron",
         "hbm",
         "dram",
         "memory",
@@ -370,12 +440,59 @@ SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
         "sk hynix",
         "hynix",
         "ai chip",
+        "ai chips",
         "philadelphia semiconductor",
+        "sox",
     ),
-    "internet": ("google", "meta", "amazon", "naver", "kakao", "software", "cloud", "ai"),
-    "auto": ("hyundai", "kia", "ev", "electric vehicle", "auto", "automaker", "tariff"),
-    "financial": ("bank", "banks", "fed", "rate", "yield", "treasury", "kb financial"),
-    "bio": ("biotech", "pharma", "fda", "celltrion", "biosimilar", "drug"),
+    "internet": (
+        "google",
+        "alphabet",
+        "meta",
+        "amazon",
+        "naver",
+        "kakao",
+        "internet",
+        "software",
+        "cloud",
+        "ecommerce",
+        "e-commerce",
+        "ad revenue",
+        "search",
+    ),
+    "auto": (
+        "hyundai",
+        "kia",
+        "ev",
+        "electric vehicle",
+        "auto",
+        "automaker",
+        "auto tariff",
+        "auto tariffs",
+        "toyota",
+        "carz",
+    ),
+    "financial": (
+        "bank",
+        "banks",
+        "xlf",
+        "jpmorgan",
+        "fed",
+        "rate",
+        "yield",
+        "treasury",
+        "kb financial",
+        "financials",
+    ),
+    "bio": (
+        "biotech",
+        "pharma",
+        "healthcare",
+        "xlv",
+        "fda",
+        "celltrion",
+        "biosimilar",
+        "drug",
+    ),
 }
 
 
@@ -414,9 +531,38 @@ def score_headline(title: str) -> tuple[float, list[str]]:
     """Score an English or Korean financial news headline in [-1.0, 1.0]."""
     lowered = title.lower()
     bear_strong, bear_s_kw = _match_keywords(lowered, STRONG_BEARISH)
+    # Prevent double-counting overlapping compound phrases ("export curbs" + "curbs", etc.)
+    if ("export curb" in bear_s_kw or "export curbs" in bear_s_kw) and "curbs" in bear_s_kw:
+        bear_strong = round(bear_strong + 0.6, 2)
+        bear_s_kw = [kw for kw in bear_s_kw if kw != "curbs"]
+    if "export ban" in bear_s_kw and "ban" in bear_s_kw:
+        bear_strong = round(bear_strong + 0.65, 2)
+        bear_s_kw = [kw for kw in bear_s_kw if kw != "ban"]
+
     bear_mod, bear_m_kw = _match_keywords(lowered, MODERATE_BEARISH)
+    # Falling interest rates / yields / inflation are NOT bearish equity signals
+    if _RATE_FALL_RE.search(lowered):
+        rate_drop_weights = {
+            "drop": -0.3,
+            "drops": -0.35,
+            "fall": -0.3,
+            "falls": -0.35,
+            "decline": -0.35,
+            "slides": -0.35,
+        }
+        for kw in list(bear_m_kw):
+            if kw in rate_drop_weights:
+                bear_mod = round(bear_mod - rate_drop_weights[kw], 2)
+                bear_m_kw.remove(kw)
+
     bull_strong, bull_s_kw = _match_keywords(lowered, STRONG_BULLISH)
     bull_mod, bull_m_kw = _match_keywords(lowered, MODERATE_BULLISH)
+    if ("closes higher" in bull_m_kw or "edges higher" in bull_m_kw) and "higher" in bull_m_kw:
+        bull_mod = round(bull_mod - 0.3, 2)
+        bull_m_kw = [kw for kw in bull_m_kw if kw != "higher"]
+    if _PCT_UP_RE.search(lowered):
+        bull_mod = round(bull_mod + 0.35, 2)
+        bull_m_kw.append("up %")
 
     if "ai boom" in bull_s_kw and any(
         neg in lowered
@@ -501,7 +647,7 @@ def score_headline(title: str) -> tuple[float, list[str]]:
 
     has_contrast = any(phrase in lowered for phrase in CONTRAST_REBOUND_PHRASES)
     if has_contrast and bull_total > 0 and bear_total < 0:
-        bear_total *= 0.4
+        bear_total *= 0.20
 
     raw = max(-1.0, min(1.0, bull_total + bear_total))
     matched = (
@@ -771,7 +917,17 @@ class GlobalMarketIntelService:
 
         macro_map = {m.symbol: m for m in indicators}
         macro_score = self._compute_macro_score(macro_map)
-        news_score, sector_scores = self._compute_news_scores(headlines)
+        news_score, news_sector_scores = self._compute_news_scores(headlines)
+        sector_macro_scores = self._compute_sector_macro_scores(macro_map)
+        sector_scores: dict[str, float] = {}
+        for sector in set(SYMBOL_SECTOR_MAP.values()):
+            s_news = news_sector_scores.get(sector, news_score)
+            s_macro = sector_macro_scores.get(sector)
+            if s_macro is not None:
+                sector_scores[sector] = round(_clamp(0.55 * s_macro + 0.45 * s_news, -1.0, 1.0), 2)
+            else:
+                sector_scores[sector] = round(s_news, 2)
+
         if indicators and headlines:
             combined = 0.55 * macro_score + 0.45 * news_score
         elif indicators:
@@ -783,6 +939,7 @@ class GlobalMarketIntelService:
         sp_1d = macro_map["^GSPC"].change_1d_pct if "^GSPC" in macro_map else 0.0
         nq_1d = macro_map["^IXIC"].change_1d_pct if "^IXIC" in macro_map else 0.0
         sox_1d = macro_map["^SOX"].change_1d_pct if "^SOX" in macro_map else 0.0
+        ewy_1d = macro_map["EWY"].change_1d_pct if "EWY" in macro_map else 0.0
         vix_px = macro_map["^VIX"].price if "^VIX" in macro_map else 18.0
         vix_1d = macro_map["^VIX"].change_1d_pct if "^VIX" in macro_map else 0.0
         krw_1d = macro_map["KRW=X"].change_1d_pct if "KRW=X" in macro_map else 0.0
@@ -799,6 +956,8 @@ class GlobalMarketIntelService:
             reasons.append(f"NASDAQ 1일 {nq_1d:+.2f}% 급락")
         if sp_1d <= -1.8:
             reasons.append(f"S&P 500 1일 {sp_1d:+.2f}% 하락")
+        if ewy_1d <= -2.2:
+            reasons.append(f"MSCI 한국 ETF(EWY) {ewy_1d:+.2f}% 급락")
         if sox_1d <= -2.0:
             reasons.append(f"SOX 반도체 1일 {sox_1d:+.2f}% 약세")
         if vix_px >= 28.0:
@@ -810,13 +969,25 @@ class GlobalMarketIntelService:
         if news_score <= -0.25:
             reasons.append(f"해외뉴스 감성 악화({news_score:+.2f})")
 
-        if combined <= -0.35 or nq_1d <= -2.0 or sp_1d <= -1.8 or vix_px >= 28.0:
+        # Isolated SOX dip when EWY & broad US indices remain steady should only gate semis
+        # (handled by evaluate_symbol_intel), not force full-market CAUTION on auto/fin/bio.
+        isolated_sox_dip = (
+            sox_1d <= -2.0
+            and "EWY" in macro_map
+            and ewy_1d >= -0.3
+            and sp_1d >= 0.0
+            and vix_px < 20.0
+            and combined > -0.12
+        )
+
+        if combined <= -0.35 or nq_1d <= -2.0 or sp_1d <= -1.8 or ewy_1d <= -2.8 or vix_px >= 28.0:
             regime: Literal["RISK_OFF", "CAUTION", "NEUTRAL", "RISK_ON"] = "RISK_OFF"
             buy_mult = 0.0
             tighten = True
         elif (
             combined <= -0.12
-            or sox_1d <= -2.0
+            or (sox_1d <= -2.0 and not isolated_sox_dip)
+            or ewy_1d <= -1.5
             or vix_px >= 25.0
             or (vix_px >= 20.0 and not rebound_vol_relief)
         ):
@@ -850,20 +1021,107 @@ class GlobalMarketIntelService:
 
     @staticmethod
     def _compute_macro_score(macro_map: dict[str, MacroIndicator]) -> float:
-        parts: list[float] = []
+        weighted_parts: list[tuple[float, float]] = []
         if "^GSPC" in macro_map:
-            parts.append(_clamp(macro_map["^GSPC"].change_1d_pct / 2.5, -1.0, 1.0))
+            weighted_parts.append((_clamp(macro_map["^GSPC"].change_1d_pct / 2.5, -1.0, 1.0), 1.0))
         if "^IXIC" in macro_map:
-            parts.append(_clamp(macro_map["^IXIC"].change_1d_pct / 3.0, -1.0, 1.0))
+            weighted_parts.append((_clamp(macro_map["^IXIC"].change_1d_pct / 3.0, -1.0, 1.0), 1.0))
         if "^SOX" in macro_map:
-            parts.append(_clamp(macro_map["^SOX"].change_1d_pct / 3.5, -1.0, 1.0))
+            weighted_parts.append((_clamp(macro_map["^SOX"].change_1d_pct / 3.5, -1.0, 1.0), 0.9))
+        if "EWY" in macro_map:
+            # Direct NYSE-traded MSCI South Korea ETF — highest overnight Korea relevance
+            weighted_parts.append((_clamp(macro_map["EWY"].change_1d_pct / 2.2, -1.0, 1.0), 1.6))
+        if "ES=F" in macro_map:
+            weighted_parts.append((_clamp(macro_map["ES=F"].change_1d_pct / 2.0, -1.0, 1.0), 0.9))
+        if "NQ=F" in macro_map:
+            weighted_parts.append((_clamp(macro_map["NQ=F"].change_1d_pct / 2.5, -1.0, 1.0), 0.9))
         if "^VIX" in macro_map:
             vix = macro_map["^VIX"].price
             vix_score = _clamp((20.0 - vix) / 10.0, -1.0, 0.5)
-            parts.append(vix_score)
+            weighted_parts.append((vix_score, 1.0))
         if "KRW=X" in macro_map:
-            parts.append(_clamp(-macro_map["KRW=X"].change_1d_pct / 1.5, -1.0, 0.5))
-        return sum(parts) / len(parts) if parts else 0.0
+            weighted_parts.append((_clamp(-macro_map["KRW=X"].change_1d_pct / 1.5, -1.0, 0.5), 1.0))
+        if not weighted_parts:
+            return 0.0
+        total_w = sum(w for _, w in weighted_parts)
+        return sum(val * w for val, w in weighted_parts) / total_w
+
+    @staticmethod
+    def _compute_sector_macro_scores(macro_map: dict[str, MacroIndicator]) -> dict[str, float]:
+        """Map US sector ETFs, futures, yields, and EWY into per-sector Korea coupling scores."""
+        ewy = (
+            _clamp(macro_map["EWY"].change_1d_pct / 2.2, -1.0, 1.0)
+            if "EWY" in macro_map
+            else None
+        )
+        gspc = (
+            _clamp(macro_map["^GSPC"].change_1d_pct / 2.5, -1.0, 1.0)
+            if "^GSPC" in macro_map
+            else None
+        )
+        nq_key = "NQ=F" if "NQ=F" in macro_map else ("^IXIC" if "^IXIC" in macro_map else None)
+        nq = (
+            _clamp(macro_map[nq_key].change_1d_pct / 2.8, -1.0, 1.0)
+            if nq_key is not None
+            else None
+        )
+        sox = (
+            _clamp(macro_map["^SOX"].change_1d_pct / 3.5, -1.0, 1.0)
+            if "^SOX" in macro_map
+            else None
+        )
+        carz = (
+            _clamp(macro_map["CARZ"].change_1d_pct / 2.2, -1.0, 1.0)
+            if "CARZ" in macro_map
+            else None
+        )
+        xlf = (
+            _clamp(macro_map["XLF"].change_1d_pct / 2.0, -1.0, 1.0)
+            if "XLF" in macro_map
+            else None
+        )
+        xlv = (
+            _clamp(macro_map["XLV"].change_1d_pct / 2.0, -1.0, 1.0)
+            if "XLV" in macro_map
+            else None
+        )
+        # Mild yield sensitivity: rising US 10Y yields mildly help financials and pressure internet
+        tnx_delta = (
+            _clamp(macro_map["^TNX"].change_1d_pct / 3.0, -0.5, 0.5)
+            if "^TNX" in macro_map
+            else None
+        )
+
+        def _blend(items: list[tuple[float | None, float]]) -> float | None:
+            valid = [(v, w) for v, w in items if v is not None]
+            if not valid:
+                return None
+            total = sum(v * w for v, w in valid) / sum(w for _, w in valid)
+            return round(_clamp(total, -1.0, 1.0), 2)
+
+        scores: dict[str, float] = {}
+        semi_val = _blend([(sox, 0.55), (ewy, 0.25), (nq, 0.20)])
+        if semi_val is not None:
+            scores["semiconductor"] = semi_val
+
+        neg_tnx = -tnx_delta if tnx_delta is not None else None
+        net_val = _blend([(nq, 0.50), (ewy, 0.35), (neg_tnx, 0.15)])
+        if net_val is not None:
+            scores["internet"] = net_val
+
+        auto_val = _blend([(carz, 0.50), (ewy, 0.30), (gspc, 0.20)])
+        if auto_val is not None:
+            scores["auto"] = auto_val
+
+        fin_val = _blend([(xlf, 0.50), (ewy, 0.25), (gspc, 0.15), (tnx_delta, 0.10)])
+        if fin_val is not None:
+            scores["financial"] = fin_val
+
+        bio_val = _blend([(xlv, 0.50), (ewy, 0.30), (gspc, 0.20)])
+        if bio_val is not None:
+            scores["bio"] = bio_val
+
+        return scores
 
     @staticmethod
     def _compute_news_scores(
@@ -883,9 +1141,13 @@ class GlobalMarketIntelService:
             weight_total += weight
             lowered = h.title.lower()
             for sector, keywords in SECTOR_KEYWORDS.items():
-                if any(
+                category_match = (
+                    (sector == "semiconductor" and h.category == "semiconductor")
+                    or (sector == "internet" and h.category == "internet_tech")
+                )
+                if category_match or any(
                     re.search(rf"\b{re.escape(kw)}\b", lowered) for kw in keywords
-                ) or (sector == "semiconductor" and h.category == "semiconductor"):
+                ):
                     sector_vals[sector].append(h.sentiment_score)
 
         overall = _clamp(weighted_sum / max(weight_total, 1.0), -1.0, 1.0)
@@ -953,9 +1215,7 @@ class GlobalMarketIntelService:
         return [item for item in results if item is not None]
 
     async def _fetch_foreign_news(self, client: httpx.AsyncClient) -> list[NewsHeadline]:
-        async def _one(
-            category: Literal["macro", "semiconductor", "korea_auto_bio"], url: str
-        ) -> list[NewsHeadline]:
+        async def _one(category: NewsCategory, url: str) -> list[NewsHeadline]:
             try:
                 resp = await client.get(url)
                 if resp.status_code != 200 or len(resp.content) > 512_000:
@@ -965,7 +1225,7 @@ class GlobalMarketIntelService:
                 parsed: list[NewsHeadline] = []
                 for item in items[:8]:
                     raw_title = (item.findtext("title") or "").strip()
-                    if not raw_title:
+                    if not raw_title or _MACRO_NOISE_RE.search(raw_title):
                         continue
                     source_el = item.find("source")
                     source = (source_el.text or "").strip() if source_el is not None else ""
@@ -990,16 +1250,23 @@ class GlobalMarketIntelService:
 
         nested = await asyncio.gather(*(_one(cat, url) for cat, url in RSS_FEEDS))
         seen_titles: set[str] = set()
-        merged: list[NewsHeadline] = []
+        balanced: list[NewsHeadline] = []
+        # Preserve balanced coverage per category (up to 3 each) instead of cherry-picking
+        # only the most extreme headlines globally, preventing panic-only extremity bias.
         for batch in nested:
-            for item in batch:
+            batch_sorted = sorted(batch, key=lambda h: abs(h.sentiment_score), reverse=True)
+            kept = 0
+            for item in batch_sorted:
                 norm = item.title.lower().strip()
-                if norm not in seen_titles:
-                    seen_titles.add(norm)
-                    merged.append(item)
-        # Prioritize headlines with strong matched catalysts first, keeping up to 10
-        merged.sort(key=lambda h: abs(h.sentiment_score), reverse=True)
-        return merged[:10]
+                if norm in seen_titles:
+                    continue
+                seen_titles.add(norm)
+                balanced.append(item)
+                kept += 1
+                if kept >= 3:
+                    break
+        balanced.sort(key=lambda h: abs(h.sentiment_score), reverse=True)
+        return balanced[:16]
 
     async def _fetch_symbol_news(
         self, client: httpx.AsyncClient

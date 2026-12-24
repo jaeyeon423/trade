@@ -773,3 +773,123 @@ async def test_vix_20_to_25_rebound_relief_classifies_neutral() -> None:
     snap3 = await GlobalMarketIntelService(http_client=c3, enabled=True).get_snapshot()
     await c3.aclose()
     assert snap3.regime == "CAUTION"
+
+
+def test_headline_scoring_fixes_reclaims_higher_double_count_and_rate_drop() -> None:
+    # Real 2026-12-24 headlines that previously mis-scored as -1.00 / -0.60 / -0.30
+    sc1, _ = score_headline(
+        "KOSPI Reclaims 5,200 Despite U.S. Export Curbs; Samsung Up 3%"
+    )
+    assert sc1 > 0.0
+
+    sc2, _ = score_headline("Kospi closes higher despite U.S. chip curbs")
+    assert sc2 > 0.0
+
+    sc3, _ = score_headline(
+        "Mortgage Rates Forecast For 2027: Experts Predict Whether Interest Rates Will Drop"
+    )
+    assert sc3 >= 0.0
+
+    # Must not double-count overlapping "export curbs" + "curbs"
+    sc4, kw4 = score_headline("New US Export Curbs Hit Chipmakers")
+    assert "export curbs" in kw4
+    assert "curbs" not in kw4
+    assert sc4 == -0.7
+
+
+def test_ai_chip_curbs_does_not_pollute_internet_sector() -> None:
+    from app.market_intel.models import NewsHeadline
+
+    _, sec_scores = GlobalMarketIntelService._compute_news_scores(
+        [
+            NewsHeadline(
+                title="New AI Chip Curbs Expose the Strategic Folly of Trump's Tariffs",
+                source="Bloomberg",
+                published_at="Thu, 24 Dec 2026 00:00:00 GMT",
+                category="macro",
+                sentiment_score=-1.0,
+            ),
+            NewsHeadline(
+                title="Naver and Kakao cloud revenue climbs on strong ad demand",
+                source="Reuters",
+                published_at="Thu, 24 Dec 2026 00:00:00 GMT",
+                category="internet_tech",
+                sentiment_score=0.65,
+            ),
+        ]
+    )
+    assert sec_scores["semiconductor"] < -0.5
+    assert sec_scores["internet"] > 0.2
+
+
+async def test_sector_etf_and_ewy_bridge_decouples_non_semi_sectors_from_sox_dip() -> None:
+    # Mirrors real 2026-12-24 tape: SOX -2.9% while S&P +0.4%, EWY +0.2%,
+    # NQ=F +1.3%, XLF +1.0%, XLV +1.0%, CARZ +0.8%, VIX 15.7
+    def decoupled_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "finance.yahoo.com" in url:
+            if "%5EVIX" in url:
+                return httpx.Response(200, content=_yahoo_payload([17.0, 15.7]))
+            if "%5ESOX" in url:
+                return httpx.Response(200, content=_yahoo_payload([10000.0, 9710.0]))
+            if "EWY" in url:
+                return httpx.Response(200, content=_yahoo_payload([127.0, 127.3]))
+            if "NQ%3DF" in url:
+                return httpx.Response(200, content=_yahoo_payload([27800.0, 28160.0]))
+            if "ES%3DF" in url:
+                return httpx.Response(200, content=_yahoo_payload([7380.0, 7450.0]))
+            if "XLF" in url:
+                return httpx.Response(200, content=_yahoo_payload([55.0, 55.6]))
+            if "XLV" in url:
+                return httpx.Response(200, content=_yahoo_payload([178.0, 179.8]))
+            if "CARZ" in url:
+                return httpx.Response(200, content=_yahoo_payload([88.0, 88.7]))
+            if "%5ETNX" in url:
+                return httpx.Response(200, content=_yahoo_payload([5.0, 5.01]))
+            if "KRW" in url:
+                return httpx.Response(200, content=_yahoo_payload([1335.0, 1337.0]))
+            return httpx.Response(200, content=_yahoo_payload([1000.0, 1004.0]))
+
+        if "Nvidia" in url or "semiconductor" in url:
+            return httpx.Response(
+                200,
+                content=_rss_payload(
+                    ["Chipmakers Fall as New US Export Curbs Hit Semiconductor Stocks"]
+                ),
+            )
+        # Include mortgage/NBA/Upbit noise + broad rebound headlines
+        return httpx.Response(
+            200,
+            content=_rss_payload(
+                [
+                    "Mortgage Rates Forecast: Experts Predict Whether Interest Rates Will Drop",
+                    "Kia Rookie Ladder: Mikel Brown Jr. rises to No. 4 - NBA.com",
+                    "DIA Jumps 175% Ahead of Upbit's Korean Won Listing",
+                    "KOSPI Reclaims 5,200 Despite U.S. Export Curbs; Samsung Up 3%",
+                    "US Banks and Healthcare ETFs Advance on Resilient Growth",
+                ]
+            ),
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(decoupled_handler))
+    svc = GlobalMarketIntelService(http_client=client, enabled=True)
+    snap = await svc.get_snapshot()
+    await client.aclose()
+
+    symbols_fetched = {m.symbol for m in snap.macro_indicators}
+    for required in ("EWY", "NQ=F", "ES=F", "^TNX", "XLF", "XLV", "CARZ"):
+        assert required in symbols_fetched
+
+    # Consumer mortgage, NBA sports, and Upbit crypto noise must be filtered out
+    for h in snap.headlines:
+        low = h.title.lower()
+        assert "mortgage" not in low
+        assert "rookie ladder" not in low
+        assert "upbit" not in low
+
+    # SOX dip + chip curbs hurt semiconductor, while XLF/XLV/CARZ + EWY keep others positive
+    assert snap.sector_scores["semiconductor"] < -0.2
+    assert snap.sector_scores["financial"] > 0.1
+    assert snap.sector_scores["bio"] > 0.1
+    assert snap.sector_scores["auto"] > 0.1
+

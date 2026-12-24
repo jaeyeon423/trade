@@ -149,7 +149,13 @@ export interface NewsHeadline {
   source: string;
   published_at: string;
   link: string;
-  category: "macro" | "semiconductor" | "korea_auto_bio";
+  category:
+    | "macro"
+    | "korea_etf"
+    | "semiconductor"
+    | "korea_auto_bio"
+    | "financial_bio"
+    | "internet_tech";
   sentiment_score: number;
   matched_keywords: string[];
 }
